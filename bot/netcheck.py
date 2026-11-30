@@ -24,7 +24,7 @@ async def log_telegram_network(settings: Settings) -> None:
             ),
             timeout=5.0,
         )
-    except (OSError, asyncio.TimeoutError) as exc:
+    except (TimeoutError, OSError) as exc:
         log.warning("DNS api.telegram.org не ответил: %s", exc)
         return
 
