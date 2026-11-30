@@ -175,7 +175,9 @@ class Settings:
             web_server=_env("WEB_SERVER", "auto").lower(),
             web_port=_port(web_port_raw, 0),
             port_from_env=bool(port_raw),
-            telegram_proxy=_env_first("TELEGRAM_PROXY", "RELAXDEV_PROXY_URL"),
+            telegram_proxy=_env_first(
+                "TELEGRAM_PROXY", "RELAXDEV_PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY"
+            ),
         )
 
     def validate(self) -> list[str]:

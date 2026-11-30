@@ -27,6 +27,7 @@ from .config import Settings
 from .deepseek import AIClient
 from .handlers import BotApp
 from .memory import ChatMemory
+from .netcheck import log_telegram_network
 from .webserver import run_health_server
 
 log = logging.getLogger("bot")
@@ -137,6 +138,8 @@ async def run() -> None:
         "Запуск pops-bot %s: модель %s, режим %s",
         __version__, settings.ai_model, settings.mode,
     )
+
+    await log_telegram_network(settings)
 
     stop = asyncio.Event()
 

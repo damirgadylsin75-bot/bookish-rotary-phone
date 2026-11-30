@@ -15,6 +15,7 @@ _CLEAR = [
     "AI_API_KEY", "AI_BASE_URL", "AI_MODEL",
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL",
     "PORT", "WEB_PORT", "WEB_SERVER", "TELEGRAM_PROXY", "RELAXDEV_PROXY_URL",
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
     "MODE", "WEBHOOK_BASE_URL", "ALLOWED_USER_IDS",
 ]
 
@@ -94,6 +95,11 @@ def test_telegram_proxy_fallback(monkeypatch) -> None:
 
     monkeypatch.setenv("TELEGRAM_PROXY", "http://telegram-proxy:3129")
     assert Settings.load().telegram_proxy == "http://telegram-proxy:3129"
+
+    monkeypatch.delenv("TELEGRAM_PROXY")
+    monkeypatch.delenv("RELAXDEV_PROXY_URL")
+    monkeypatch.setenv("HTTPS_PROXY", "http://platform-proxy:8080")
+    assert Settings.load().telegram_proxy == "http://platform-proxy:8080"
 
 
 def test_validation_mentions_llm_alias(monkeypatch) -> None:
