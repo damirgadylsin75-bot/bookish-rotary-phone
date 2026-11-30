@@ -201,26 +201,7 @@ async def log_telegram_network(settings: Settings) -> str:
             ai_parts.hostname, ai_port, ai_detail,
         )
 
-    # Проверяем доступность хостов RelaxWeb relay / proxy с площадки
-    for host, port in [("hook.relaxweb.ru", 443), ("proxy.relaxdev.ru", 443), ("tgproxy.relaxdev.ru", 443)]:
-        _ok, _detail = await probe_tcp(host, port)
-        log.info("Проба %s:%s: %s", host, port, _detail)
 
-    # Пробуем HTTP-запрос к tgproxy.relaxdev.ru:443
-    try:
-        import httpx
-        for test_url in [
-            "https://tgproxy.relaxdev.ru",
-            "https://proxy.relaxdev.ru",
-            f"https://tgproxy.relaxdev.ru/bot{settings.bot_token}/getMe",
-            f"https://proxy.relaxdev.ru/bot{settings.bot_token}/getMe",
-        ]:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(test_url)
-                clean_url = test_url.replace(settings.bot_token, "BOT_TOKEN") if settings.bot_token else test_url
-                log.info("GET %s -> %s %s", clean_url, resp.status_code, resp.text[:60])
-    except Exception as exc:
-        log.info("Ошибка HTTP-пробы прокси: %s", exc)
 
     chosen = ""
     if candidates:
