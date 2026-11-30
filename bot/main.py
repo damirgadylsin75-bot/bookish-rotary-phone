@@ -139,8 +139,6 @@ async def run() -> None:
         __version__, settings.ai_model, settings.mode,
     )
 
-    await log_telegram_network(settings)
-
     stop = asyncio.Event()
 
     # HTTP-сервер здоровья (RelaxDev: WEB_PORT=8080). Ошибка порта не критична.
@@ -148,6 +146,9 @@ async def run() -> None:
     if settings.mode == "polling" and settings.http_port:
         health_task = asyncio.create_task(run_health_server(settings, stop))
         await asyncio.sleep(0)
+
+    # Диагностика сети уже после того, как порт занят: платформа видит живой сервис.
+    await log_telegram_network(settings)
 
     session = AiohttpSession(
         timeout=30.0,
