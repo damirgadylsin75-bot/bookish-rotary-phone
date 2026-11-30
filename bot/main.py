@@ -21,6 +21,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 from aiogram.types import BotCommand
+from aiohttp_socks import ProxyConnectionError
 
 from . import __version__
 from .config import Settings
@@ -35,9 +36,9 @@ log = logging.getLogger("bot")
 HEARTBEAT_INTERVAL = 15.0
 
 TELEGRAM_NETWORK_HINT = (
-    " На RelaxDev: тип проекта «Telegram Bot» подключает сеть сам; для проекта"
-    " Python/Web/Docker добавьте переменную TG_OPTION=1. Если таймауты остаются —"
-    " включите исходящий прокси (RELAXDEV_PROXY_URL) в разделе «Переменные»."
+    " На RelaxDev: включите TG_OPTION=1 (именно 1, не 0) и ПЕРЕСОБЕРИТЕ проект —"
+    " сеть подключается при создании контейнера. Если не поможет, включите"
+    " исходящий прокси (RELAXDEV_PROXY_URL) и проверьте, что он доступен."
 )
 
 COMMANDS = [
@@ -148,11 +149,12 @@ async def run() -> None:
         await asyncio.sleep(0)
 
     # Диагностика сети уже после того, как порт занят: платформа видит живой сервис.
-    await log_telegram_network(settings)
+    # Возвращает прокси, только если он реально доступен из контейнера.
+    telegram_proxy = await log_telegram_network(settings)
 
     session = AiohttpSession(
         timeout=30.0,
-        proxy=settings.telegram_proxy or None,
+        proxy=telegram_proxy or None,
     )
     bot = Bot(
         settings.bot_token,
@@ -187,7 +189,7 @@ async def run() -> None:
                 raise SystemExit(
                     "Telegram отклонил BOT_TOKEN. Проверьте токен из @BotFather."
                 ) from None
-            except TelegramNetworkError as exc:
+            except (TelegramNetworkError, ProxyConnectionError) as exc:
                 if attempt >= 5:
                     raise SystemExit(
                         "Нет связи с Telegram: " + str(exc) + TELEGRAM_NETWORK_HINT

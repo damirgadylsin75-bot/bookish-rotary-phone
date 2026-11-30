@@ -9,10 +9,50 @@ import socket
 import ssl
 import time
 from contextlib import suppress
+from urllib.parse import urlsplit
 
 from .config import Settings
 
 log = logging.getLogger(__name__)
+
+
+def proxy_display(proxy: str) -> str:
+    """host:port прокси без логина/пароля — безопасно писать в лог."""
+    if not proxy:
+        return "нет"
+    raw = proxy if "://" in proxy else "http://" + proxy
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "задан"
+    if not parts.hostname:
+        return "задан"
+    return parts.hostname + (":" + str(parts.port) if parts.port else "")
+
+
+async def probe_proxy(proxy: str, timeout: float = 4.0) -> tuple[bool, str]:
+    """Проверяет, доступен ли TCP-порт прокси из контейнера."""
+    raw = proxy if "://" in proxy else "http://" + proxy
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False, "неверный адрес"
+    if not parts.hostname or not parts.port:
+        return False, "нет host:port в адресе"
+
+    started = time.monotonic()
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(parts.hostname, parts.port),
+            timeout=timeout,
+        )
+    except (TimeoutError, OSError) as exc:
+        return False, "ошибка " + type(exc).__name__
+    elapsed = time.monotonic() - started
+    writer.close()
+    with suppress(Exception):
+        await writer.wait_closed()
+    return True, f"ok ({elapsed:.1f} c)"
 
 
 async def _probe(host: str, family: int, timeout: float = 5.0) -> str:
@@ -39,11 +79,11 @@ async def _probe(host: str, family: int, timeout: float = 5.0) -> str:
     return f"ok ({elapsed:.1f} c)"
 
 
-async def log_telegram_network(settings: Settings) -> None:
-    """Пишет в лог, какие адреса и прокси видит контейнер. Ничего не ломает."""
-    has_proxy = bool(settings.telegram_proxy)
+async def log_telegram_network(settings: Settings) -> str:
+    """Логирует состояние сети и возвращает прокси, который реально доступен."""
     has_env_proxy = bool(os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY"))
     tg_option = os.getenv("TG_OPTION", "")
+    chosen_proxy = settings.telegram_proxy
 
     try:
         infos = await asyncio.wait_for(
@@ -54,16 +94,16 @@ async def log_telegram_network(settings: Settings) -> None:
         )
     except (TimeoutError, OSError) as exc:
         log.warning("DNS api.telegram.org не ответил: %s", exc)
-        return
+        infos = []
 
     ipv4 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET})
     ipv6 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET6})
     log.info(
-        "Сеть Telegram: IPv4-адресов=%s, IPv6-адресов=%s, прокси для Telegram=%s, "
+        "Сеть Telegram: IPv4-адресов=%s, IPv6-адресов=%s, прокси=%s, "
         "HTTP_PROXY=%s, TG_OPTION=%s",
         len(ipv4),
         len(ipv6),
-        "да" if has_proxy else "нет",
+        proxy_display(settings.telegram_proxy),
         "да" if has_env_proxy else "нет",
         tg_option or "не задан",
     )
@@ -77,9 +117,20 @@ async def log_telegram_network(settings: Settings) -> None:
         results = await asyncio.gather(*probes)
         log.info("TCP-проба api.telegram.org: " + "; ".join(results))
 
-    if not has_proxy and settings.mode == "polling":
+    if settings.telegram_proxy:
+        reachable, detail = await probe_proxy(settings.telegram_proxy)
+        log.info("Прокси %s: %s", proxy_display(settings.telegram_proxy), detail)
+        if not reachable:
+            log.warning(
+                "Прокси недоступен из контейнера — работаю без него. "
+                "Похоже, у контейнера нет внешней сети: на RelaxDev включите "
+                "TG_OPTION=1 (именно 1) и ПЕРЕСОБЕРИТЕ проект."
+            )
+            chosen_proxy = ""
+
+    if not chosen_proxy and settings.mode == "polling":
         log.warning(
-            "Если TCP-проба ниже с ошибкой — прямой сети до Telegram нет. "
-            "Включите исходящий прокси в RelaxDev («Переменные» → «Webhook / Proxy» → "
-            "«Получить адрес прокси») и пересоберите проект."
+            "Прямой сети до Telegram может не быть. На RelaxDev включите TG_OPTION=1 "
+            "и пересоберите проект либо включите исходящий прокси."
         )
+    return chosen_proxy
