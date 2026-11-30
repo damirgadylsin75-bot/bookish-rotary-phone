@@ -33,6 +33,12 @@ log = logging.getLogger("bot")
 
 HEARTBEAT_INTERVAL = 15.0
 
+TELEGRAM_NETWORK_HINT = (
+    " На RelaxDev: тип проекта «Telegram Bot» подключает сеть сам; для проекта"
+    " Python/Web/Docker добавьте переменную TG_OPTION=1. Если таймауты остаются —"
+    " включите исходящий прокси (RELAXDEV_PROXY_URL) в разделе «Переменные»."
+)
+
 COMMANDS = [
     BotCommand(command="start", description="Начать / приветствие"),
     BotCommand(command="help", description="Что я умею"),
@@ -140,7 +146,10 @@ async def run() -> None:
         health_task = asyncio.create_task(run_health_server(settings, stop))
         await asyncio.sleep(0)
 
-    session = AiohttpSession(proxy=settings.telegram_proxy) if settings.telegram_proxy else None
+    session = AiohttpSession(
+        timeout=30.0,
+        proxy=settings.telegram_proxy or None,
+    )
     bot = Bot(
         settings.bot_token,
         session=session,
@@ -177,11 +186,16 @@ async def run() -> None:
             except TelegramNetworkError as exc:
                 if attempt >= 5:
                     raise SystemExit(
-                        "Нет связи с Telegram (проверьте сеть/прокси): " + str(exc)
+                        "Нет связи с Telegram: " + str(exc) + TELEGRAM_NETWORK_HINT
                     ) from None
+                if attempt == 0:
+                    log.warning(
+                        "Нет связи с Telegram (%s). %s",
+                        exc, TELEGRAM_NETWORK_HINT.strip(),
+                    )
                 log.warning(
-                    "Нет связи с Telegram (%s). Повтор через %s c",
-                    exc, 3 * (attempt + 1),
+                    "Повтор подключения через %s c (попытка %s из 6)",
+                    3 * (attempt + 1), attempt + 2,
                 )
                 await asyncio.sleep(3 * (attempt + 1))
         if me is None:
