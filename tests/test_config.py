@@ -102,6 +102,23 @@ def test_telegram_proxy_fallback(monkeypatch) -> None:
     assert Settings.load().telegram_proxy == "http://platform-proxy:8080"
 
 
+def test_proxy_candidates_priority_and_dedup(monkeypatch) -> None:
+    _clean(monkeypatch)
+    monkeypatch.setenv("BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("RELAXDEV_PROXY_URL", "http://dead:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://platform:8080")
+
+    assert Settings.load().proxy_candidates == [
+        ("RELAXDEV_PROXY_URL", "http://dead:3128"),
+        ("HTTPS_PROXY", "http://platform:8080"),
+    ]
+
+    # Тот же адрес под другим именем не дублируется.
+    monkeypatch.setenv("HTTP_PROXY", "http://platform:8080")
+    assert len(Settings.load().proxy_candidates) == 2
+
+
 def test_validation_mentions_llm_alias(monkeypatch) -> None:
     _clean(monkeypatch)
     settings = Settings.load()

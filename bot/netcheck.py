@@ -9,11 +9,15 @@ import socket
 import ssl
 import time
 from contextlib import suppress
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import Settings
 
 log = logging.getLogger(__name__)
+
+# /proc/net/if_inet6 есть только в Linux-контейнере — на других ОС проверка просто пустая.
+IF_INET6 = Path("/proc/net/if_inet6")
 
 
 def proxy_display(proxy: str) -> str:
@@ -28,6 +32,29 @@ def proxy_display(proxy: str) -> str:
     if not parts.hostname:
         return "задан"
     return parts.hostname + (":" + str(parts.port) if parts.port else "")
+
+
+def _parse_if_inet6(text: str) -> list[str]:
+    """Глобальные IPv6-адреса из /proc/net/if_inet6 (scope 00; 20 — link-local, 10 — loopback)."""
+    addresses: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[3] != "00" or len(parts[0]) != 32:
+            continue
+        try:
+            address = socket.inet_ntop(socket.AF_INET6, bytes.fromhex(parts[0]))
+        except (OSError, ValueError):
+            continue
+        addresses.append(address)
+    return addresses
+
+
+def container_global_ipv6() -> list[str]:
+    """IPv6-адреса, выданные контейнеру: пусто = сеть с IPv6 (TG_OPTION) не подключена."""
+    try:
+        return _parse_if_inet6(IF_INET6.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return []
 
 
 async def probe_tcp(host: str, port: int, timeout: float = 4.0) -> tuple[bool, str]:
@@ -83,11 +110,36 @@ async def _probe(host: str, family: int, timeout: float = 5.0) -> str:
     return f"ok ({elapsed:.1f} c)"
 
 
+def _warn_no_route(tg_option: str, container_ipv6: list[str], ai_ok: bool | None) -> None:
+    """Объясняет в логе, чего именно не хватает: IPv6, сети или прокси."""
+    if tg_option.strip() == "1" and not container_ipv6:
+        log.warning(
+            "TG_OPTION=1 задан, но контейнеру не выдан глобальный IPv6 — сеть "
+            "платформы к нему не подключена. «Перезапуск» сеть не меняет: нажмите "
+            "«Пересобрать»/«Задеплоить», чтобы контейнер создался заново."
+        )
+    elif tg_option.strip() != "1":
+        log.warning(
+            "Прямого выхода в Telegram нет: api.telegram.org с серверов RelaxDev "
+            "доступен только по IPv6. Добавьте переменную TG_OPTION=1 и пересоберите проект."
+        )
+    else:
+        log.warning(
+            "IPv6 контейнеру выдан, но api.telegram.org по нему молчит — сеть "
+            "фильтруется на стороне платформы, вопрос к поддержке RelaxDev."
+        )
+    if ai_ok is False:
+        log.warning(
+            "Хост модели тоже недоступен: похоже, у контейнера нет исходящей сети "
+            "вообще — это настройка платформы, а не код бота."
+        )
+
+
 async def log_telegram_network(settings: Settings) -> str:
     """Логирует состояние сети и возвращает прокси, который реально доступен."""
-    has_env_proxy = bool(os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY"))
     tg_option = os.getenv("TG_OPTION", "")
-    chosen_proxy = settings.telegram_proxy
+    candidates = settings.proxy_candidates
+    container_ipv6 = container_global_ipv6()
 
     try:
         infos = await asyncio.wait_for(
@@ -103,25 +155,38 @@ async def log_telegram_network(settings: Settings) -> str:
     ipv4 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET})
     ipv6 = sorted({info[4][0] for info in infos if info[0] == socket.AF_INET6})
     log.info(
-        "Сеть Telegram: IPv4-адресов=%s, IPv6-адресов=%s, прокси=%s, "
-        "HTTP_PROXY=%s, TG_OPTION=%s",
+        "Сеть Telegram: IPv4-адресов=%s, IPv6-адресов=%s, IPv6 у контейнера=%s, TG_OPTION=%s",
         len(ipv4),
         len(ipv6),
-        proxy_display(settings.telegram_proxy),
-        "да" if has_env_proxy else "нет",
+        (str(len(container_ipv6)) + " глоб.") if container_ipv6 else "нет",
         tg_option or "не задан",
     )
+    if candidates:
+        log.info(
+            "Прокси в окружении: "
+            + ", ".join(f"{name}={proxy_display(value)}" for name, value in candidates)
+        )
+    else:
+        log.info("Прокси в окружении: нет (TELEGRAM_PROXY/HTTP(S)_PROXY не заданы)")
 
+    direct_ok = False
     probes = []
     if ipv6:
-        probes.append(_probe(ipv6[0], socket.AF_INET6))
+        probes.append(("IPv6", _probe(ipv6[0], socket.AF_INET6)))
     if ipv4:
-        probes.append(_probe(ipv4[0], socket.AF_INET))
+        probes.append(("IPv4", _probe(ipv4[0], socket.AF_INET)))
     if probes:
-        results = await asyncio.gather(*probes)
-        log.info("TCP-проба api.telegram.org: " + "; ".join(results))
+        results = await asyncio.gather(*(probe for _name, probe in probes))
+        log.info(
+            "TCP-проба api.telegram.org: "
+            + "; ".join(
+                f"{name}: {result}" for (name, _), result in zip(probes, results, strict=False)
+            )
+        )
+        direct_ok = any(result.startswith("ok") for result in results)
 
     # Проверяем, есть ли вообще внешняя сеть: пробуем хост API модели.
+    ai_ok: bool | None = None
     try:
         ai_parts = urlsplit(settings.ai_base_url)
     except ValueError:
@@ -133,26 +198,24 @@ async def log_telegram_network(settings: Settings) -> str:
             "Внешняя сеть (API модели %s:%s): %s",
             ai_parts.hostname, ai_port, ai_detail,
         )
-        if not ai_ok:
+
+    chosen = ""
+    if candidates:
+        results = await asyncio.gather(*(probe_proxy(value) for _name, value in candidates))
+        reachable: list[tuple[str, str]] = []
+        for (name, value), (ok, detail) in zip(candidates, results, strict=False):
+            log.info("Прокси %s (%s): %s", proxy_display(value), name, detail)
+            if ok:
+                reachable.append((name, value))
+        if reachable:
+            name, chosen = reachable[0]
+            log.info("Telegram пойдёт через прокси %s (%s)", proxy_display(chosen), name)
+        else:
             log.warning(
-                "Хост модели тоже недоступен — у контейнера, похоже, нет исходящей "
-                "сети вообще (вопрос к платформе, не к коду)."
+                "Ни один прокси из окружения не доступен из контейнера: %s",
+                ", ".join(proxy_display(value) for _name, value in candidates),
             )
 
-    if settings.telegram_proxy:
-        reachable, detail = await probe_proxy(settings.telegram_proxy)
-        log.info("Прокси %s: %s", proxy_display(settings.telegram_proxy), detail)
-        if not reachable:
-            log.warning(
-                "Прокси недоступен из контейнера — работаю без него. "
-                "Похоже, у контейнера нет внешней сети: на RelaxDev включите "
-                "TG_OPTION=1 (именно 1) и ПЕРЕСОБЕРИТЕ проект."
-            )
-            chosen_proxy = ""
-
-    if not chosen_proxy and settings.mode == "polling":
-        log.warning(
-            "Прямой сети до Telegram может не быть. На RelaxDev включите TG_OPTION=1 "
-            "и пересоберите проект либо включите исходящий прокси."
-        )
-    return chosen_proxy
+    if not chosen and not direct_ok and settings.mode == "polling":
+        _warn_no_route(tg_option, container_ipv6, ai_ok)
+    return chosen

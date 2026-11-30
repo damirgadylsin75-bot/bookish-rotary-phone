@@ -16,6 +16,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = BASE_DIR / ".env"
 load_dotenv(ENV_FILE)
 
+# Прокси для Telegram: от явного TELEGRAM_PROXY до переменных, которые ставит платформа.
+PROXY_ENV_NAMES = ("TELEGRAM_PROXY", "RELAXDEV_PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY")
+
 
 def _env(name: str, default: str = "") -> str:
     return (os.getenv(name) or default).strip()
@@ -100,6 +103,23 @@ class Settings:
     port_from_env: bool = False
     telegram_proxy: str = ""
 
+    @property
+    def proxy_candidates(self) -> list[tuple[str, str]]:
+        """Все прокси из окружения по приоритету: [(имя переменной, значение)].
+
+        На RelaxDev платформа сама проставляет HTTP_PROXY/HTTPS_PROXY, а
+        RELAXDEV_PROXY_URL может оказаться чужим (недоступным из контейнера)
+        адресом — поэтому проверяем каждый кандидат, а не только первый.
+        """
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for name in PROXY_ENV_NAMES:
+            value = _env(name)
+            if value and value not in seen:
+                seen.add(value)
+                candidates.append((name, value))
+        return candidates
+
     # --- производные пути -------------------------------------------------
     @property
     def db_path(self) -> Path:
@@ -175,9 +195,7 @@ class Settings:
             web_server=_env("WEB_SERVER", "auto").lower(),
             web_port=_port(web_port_raw, 0),
             port_from_env=bool(port_raw),
-            telegram_proxy=_env_first(
-                "TELEGRAM_PROXY", "RELAXDEV_PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY"
-            ),
+            telegram_proxy=_env_first(*PROXY_ENV_NAMES),
         )
 
     def validate(self) -> list[str]:
