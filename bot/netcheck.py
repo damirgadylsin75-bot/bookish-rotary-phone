@@ -30,20 +30,12 @@ def proxy_display(proxy: str) -> str:
     return parts.hostname + (":" + str(parts.port) if parts.port else "")
 
 
-async def probe_proxy(proxy: str, timeout: float = 4.0) -> tuple[bool, str]:
-    """Проверяет, доступен ли TCP-порт прокси из контейнера."""
-    raw = proxy if "://" in proxy else "http://" + proxy
-    try:
-        parts = urlsplit(raw)
-    except ValueError:
-        return False, "неверный адрес"
-    if not parts.hostname or not parts.port:
-        return False, "нет host:port в адресе"
-
+async def probe_tcp(host: str, port: int, timeout: float = 4.0) -> tuple[bool, str]:
+    """Проверяет TCP-доступность произвольного host:port из контейнера."""
     started = time.monotonic()
     try:
         _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(parts.hostname, parts.port),
+            asyncio.open_connection(host, port),
             timeout=timeout,
         )
     except (TimeoutError, OSError) as exc:
@@ -53,6 +45,18 @@ async def probe_proxy(proxy: str, timeout: float = 4.0) -> tuple[bool, str]:
     with suppress(Exception):
         await writer.wait_closed()
     return True, f"ok ({elapsed:.1f} c)"
+
+
+async def probe_proxy(proxy: str, timeout: float = 4.0) -> tuple[bool, str]:
+    """Проверяет, доступен ли TCP-порт прокси из контейнера."""
+    raw = proxy if "://" in proxy else "http://" + proxy
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False, "неверный адрес"
+    if not parts.hostname or not parts.port:
+        return False, "нет host:port в адресе"
+    return await probe_tcp(parts.hostname, parts.port, timeout=timeout)
 
 
 async def _probe(host: str, family: int, timeout: float = 5.0) -> str:
@@ -116,6 +120,24 @@ async def log_telegram_network(settings: Settings) -> str:
     if probes:
         results = await asyncio.gather(*probes)
         log.info("TCP-проба api.telegram.org: " + "; ".join(results))
+
+    # Проверяем, есть ли вообще внешняя сеть: пробуем хост API модели.
+    try:
+        ai_parts = urlsplit(settings.ai_base_url)
+    except ValueError:
+        ai_parts = None
+    if ai_parts and ai_parts.hostname:
+        ai_port = ai_parts.port or (443 if ai_parts.scheme == "https" else 80)
+        ai_ok, ai_detail = await probe_tcp(ai_parts.hostname, ai_port)
+        log.info(
+            "Внешняя сеть (API модели %s:%s): %s",
+            ai_parts.hostname, ai_port, ai_detail,
+        )
+        if not ai_ok:
+            log.warning(
+                "Хост модели тоже недоступен — у контейнера, похоже, нет исходящей "
+                "сети вообще (вопрос к платформе, не к коду)."
+            )
 
     if settings.telegram_proxy:
         reachable, detail = await probe_proxy(settings.telegram_proxy)
