@@ -92,8 +92,10 @@ ensure_env_file() {
     log "Создан .env из .env.example"
   fi
 
-  local token="${BOT_TOKEN:-}"
-  local api_key="${DEEPSEEK_API_KEY:-}"
+  local token="${BOT_TOKEN:-${TELEGRAM_BOT_TOKEN:-}}"
+  local api_key="${DEEPSEEK_API_KEY:-${LLM_API_KEY:-}}"
+  local base_url="${DEEPSEEK_BASE_URL:-${LLM_BASE_URL:-}}"
+  local model="${DEEPSEEK_MODEL:-${LLM_MODEL:-}}"
 
   # Если переменные не переданы, берём уже сохранённые значения из .env,
   # чтобы повторный деплой не спрашивал секреты заново.
@@ -103,6 +105,9 @@ ensure_env_file() {
   if [[ -z "$api_key" ]]; then
     api_key=$(sed -n 's/^DEEPSEEK_API_KEY=//p' .env | head -n1) || true
   fi
+  if [[ -z "$api_key" ]]; then
+    api_key=$(sed -n 's/^LLM_API_KEY=//p' .env | head -n1) || true
+  fi
 
   if [[ -z "$token" ]]; then
     read -r -p "Telegram BOT_TOKEN (из @BotFather): " token || true
@@ -111,18 +116,18 @@ ensure_env_file() {
   [[ "$token" == *:* ]] || warn "BOT_TOKEN не похож на токен BotFather (нет двоеточия)."
 
   if [[ -z "$api_key" ]]; then
-    read -r -s -p "DEEPSEEK_API_KEY (ключ API модели): " api_key || true
+    read -r -s -p "Ключ API модели (DEEPSEEK_API_KEY или LLM_API_KEY): " api_key || true
     echo
   fi
   [[ -n "$api_key" ]] || fail "DEEPSEEK_API_KEY обязателен."
 
   set_env BOT_TOKEN "$token" .env
   set_env DEEPSEEK_API_KEY "$api_key" .env
-  if [[ -n "${DEEPSEEK_BASE_URL:-}" ]]; then
-    set_env DEEPSEEK_BASE_URL "$DEEPSEEK_BASE_URL" .env
+  if [[ -n "$base_url" ]]; then
+    set_env DEEPSEEK_BASE_URL "$base_url" .env
   fi
-  if [[ -n "${DEEPSEEK_MODEL:-}" ]]; then
-    set_env DEEPSEEK_MODEL "$DEEPSEEK_MODEL" .env
+  if [[ -n "$model" ]]; then
+    set_env DEEPSEEK_MODEL "$model" .env
   fi
   if [[ -n "${BOT_NAME:-}" ]]; then
     set_env BOT_NAME "$BOT_NAME" .env
