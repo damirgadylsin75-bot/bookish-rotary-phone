@@ -66,7 +66,9 @@ async def probe_tcp(host: str, port: int, timeout: float = 4.0) -> tuple[bool, s
             timeout=timeout,
         )
     except (TimeoutError, OSError) as exc:
-        return False, "ошибка " + type(exc).__name__
+        # Текст исключения нужен целиком: ECONNREFUSED, EHOSTUNREACH и таймаут
+        # означают разные причины и лечатся по-разному.
+        return False, f"ошибка {type(exc).__name__}: {exc}"
     elapsed = time.monotonic() - started
     writer.close()
     with suppress(Exception):
@@ -74,16 +76,70 @@ async def probe_tcp(host: str, port: int, timeout: float = 4.0) -> tuple[bool, s
     return True, f"ok ({elapsed:.1f} c)"
 
 
-async def probe_proxy(proxy: str, timeout: float = 4.0) -> tuple[bool, str]:
-    """Проверяет, доступен ли TCP-порт прокси из контейнера."""
+# Порты, на которых платформа может держать прокси: если в адресе порт не
+# отвечает, соседние проверяем сами, чтобы не гадать.
+PROXY_PORTS = (3128, 8080, 8888, 443, 1080, 8118, 3129)
+
+
+def proxy_parts(proxy: str) -> tuple[str, int, str]:
+    """host, port и схема из адреса прокси; пустые значения при ошибке."""
     raw = proxy if "://" in proxy else "http://" + proxy
     try:
         parts = urlsplit(raw)
     except ValueError:
-        return False, "неверный адрес"
-    if not parts.hostname or not parts.port:
-        return False, "нет host:port в адресе"
-    return await probe_tcp(parts.hostname, parts.port, timeout=timeout)
+        return "", 0, ""
+    return parts.hostname or "", parts.port or 0, parts.scheme or "http"
+
+
+async def find_proxy_port(proxy: str, timeout: float = 3.0) -> tuple[bool, str, int]:
+    """Ищет живой порт прокси: сначала из адреса, затем типовые."""
+    host, port, _scheme = proxy_parts(proxy)
+    if not host:
+        return False, "неверный адрес", 0
+    ports = ([port] if port else []) + [p for p in PROXY_PORTS if p != port]
+    seen: list[str] = []
+    for candidate_port in ports:
+        ok, detail = await probe_tcp(host, candidate_port, timeout=timeout)
+        seen.append(f"{candidate_port}: {detail}")
+        if ok:
+            note = "" if candidate_port == port else " (порт из адреса не отвечает)"
+            return True, f"ok на порту {candidate_port}{note}", candidate_port
+    return False, "не отвечает ни один порт — " + "; ".join(seen[:3]), 0
+
+
+async def probe_proxy(proxy: str, timeout: float = 3.0) -> tuple[bool, str]:
+    """Проверяет, доступен ли TCP-порт прокси из контейнера."""
+    ok, detail, _port = await find_proxy_port(proxy, timeout=timeout)
+    return ok, detail
+
+
+async def probe_connect(
+    host: str, port: int, target: str = "api.telegram.org:443", timeout: float = 8.0
+) -> tuple[bool, str]:
+    """Проверяет, туннелирует ли HTTP-прокси HTTPS до Telegram (CONNECT)."""
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout
+        )
+    except (TimeoutError, OSError) as exc:
+        return False, f"нет TCP: {type(exc).__name__}"
+    try:
+        writer.write(
+            (
+                f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"
+            ).encode()
+        )
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+    except (TimeoutError, OSError) as exc:
+        return False, f"нет ответа: {type(exc).__name__}"
+    finally:
+        writer.close()
+        with suppress(Exception):
+            await writer.wait_closed()
+    status = line.decode("latin-1", "replace").strip()
+    return " 200 " in f" {status} ", status[:90] or "пустой ответ"
 
 
 async def _probe(host: str, family: int, timeout: float = 5.0) -> str:
@@ -205,19 +261,32 @@ async def log_telegram_network(settings: Settings) -> str:
 
     chosen = ""
     if candidates:
-        results = await asyncio.gather(*(probe_proxy(value) for _name, value in candidates))
-        reachable: list[tuple[str, str]] = []
-        for (name, value), (ok, detail) in zip(candidates, results, strict=False):
+        results = await asyncio.gather(*(find_proxy_port(value) for _name, value in candidates))
+        alive: list[tuple[str, str, int]] = []
+        for (name, value), (ok, detail, port) in zip(candidates, results, strict=False):
             log.info("Прокси %s (%s): %s", proxy_display(value), name, detail)
             if ok:
-                reachable.append((name, value))
-        if reachable:
-            name, chosen = reachable[0]
-            log.info("Telegram пойдёт через прокси %s (%s)", proxy_display(chosen), name)
-        else:
+                alive.append((name, value, port))
+        for name, value, port in alive:
+            host, _port, scheme = proxy_parts(value)
+            tunnel_ok, status = await probe_connect(host, port)
+            log.info(
+                "Прокси %s: CONNECT api.telegram.org:443 -> %s",
+                proxy_display(value), status,
+            )
+            if tunnel_ok:
+                chosen = f"{scheme}://{host}:{port}"
+                log.info("Telegram пойдёт через прокси %s (%s)", proxy_display(chosen), name)
+                break
+        if not alive:
             log.warning(
                 "Ни один прокси из окружения не доступен из контейнера: %s",
                 ", ".join(proxy_display(value) for _name, value in candidates),
+            )
+        elif not chosen:
+            log.warning(
+                "Прокси отвечает, но api.telegram.org через него не открывается: "
+                "похоже, он принимает только адреса платформы."
             )
 
     if not chosen and not direct_ok and settings.mode == "polling":
