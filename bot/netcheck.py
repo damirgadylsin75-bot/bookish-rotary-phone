@@ -142,6 +142,20 @@ async def probe_connect(
     return " 200 " in f" {status} ", status[:90] or "пустой ответ"
 
 
+async def egress_ip(timeout: float = 6.0) -> str:
+    """Внешний IP контейнера: его просят в поддержке, когда прокси не пускает."""
+    def _fetch() -> str:
+        from urllib.request import urlopen
+
+        with urlopen("https://api.ipify.org", timeout=timeout) as resp:
+            return resp.read(64).decode("ascii", "replace").strip()
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=timeout + 2)
+    except (TimeoutError, OSError, ValueError):
+        return ""
+
+
 async def _probe(host: str, family: int, timeout: float = 5.0) -> str:
     """Проверяет TCP+TLS до конкретного адреса Telegram."""
     context = ssl.create_default_context()
@@ -290,5 +304,11 @@ async def log_telegram_network(settings: Settings) -> str:
             )
 
     if not chosen and not direct_ok and settings.mode == "polling":
+        ip = await egress_ip()
+        if ip:
+            log.warning(
+                "Внешний IP контейнера: %s — приложите его к заявке в поддержку, "
+                "если прокси платформы не пускает.", ip,
+            )
         _warn_no_route(tg_option, container_ipv6, ai_ok)
     return chosen
