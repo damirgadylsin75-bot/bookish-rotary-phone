@@ -21,7 +21,7 @@ from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramUnauthorizedError,
 )
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, BotFullInfo
 from aiohttp_socks import ProxyConnectionError
 
 from . import __version__
@@ -31,6 +31,21 @@ from .handlers import BotApp
 from .memory import ChatMemory
 from .netcheck import log_telegram_network
 from .webserver import run_health_server
+
+# Совместимость с эмулятором Bot Lab (RelaxNet), возвращающим Bot API 7.x
+for _field in (
+    "supports_guest_queries",
+    "needs_inline_query_location",
+    "has_topics_enabled",
+    "allows_users_to_create_topics",
+    "has_topic_sidebar",
+    "can_manage_bots",
+    "supports_join_request_queries",
+):
+    if _field in getattr(BotFullInfo, "model_fields", {}):
+        BotFullInfo.model_fields[_field].default = False
+with contextlib.suppress(Exception):
+    BotFullInfo.model_rebuild(force=True)
 
 log = logging.getLogger("bot")
 
