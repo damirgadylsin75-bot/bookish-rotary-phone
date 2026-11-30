@@ -29,7 +29,7 @@ from .config import Settings
 from .deepseek import AIClient
 from .handlers import BotApp
 from .memory import ChatMemory
-from .netcheck import log_telegram_network
+from .netcheck import log_telegram_network, proxy_display
 from .webserver import run_health_server
 
 # Совместимость с эмулятором Bot Lab (RelaxNet), возвращающим Bot API 7.x
@@ -177,10 +177,11 @@ async def run() -> None:
     if api_server:
         log.info("Используется эмулятор / кастомный Bot API сервер: %s", settings.telegram_api_url)
 
+    route_proxy = telegram_proxy
     session = AiohttpSession(
         api=api_server or TelegramAPIServer.from_base("https://api.telegram.org"),
         timeout=30.0,
-        proxy=telegram_proxy or None,
+        proxy=route_proxy or None,
     )
     bot = Bot(
         settings.bot_token,
@@ -224,6 +225,17 @@ async def run() -> None:
                     )
                 # Контейнер живёт и ждёт: сеть до Telegram может появиться позже
                 # (IPv6, прокси платформы). Падение контейнера только мешает.
+                # Прокси/сеть платформы могут включить позже: перепроверяем
+                # маршрут и переключаем сессию без перезапуска контейнера.
+                if attempt % 6 == 0:
+                    found = await log_telegram_network(settings)
+                    if found and found != route_proxy:
+                        route_proxy = found
+                        session.proxy = found
+                        log.warning(
+                            "Маршрут до Telegram изменился: работаю через прокси %s",
+                            proxy_display(found),
+                        )
                 delay = min(3 * attempt, 60)
                 log.warning(
                     "Повтор подключения через %s c (попытка %s)", delay, attempt + 1
