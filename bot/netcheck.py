@@ -201,6 +201,11 @@ async def log_telegram_network(settings: Settings) -> str:
             ai_parts.hostname, ai_port, ai_detail,
         )
 
+    # Проверяем доступность хостов RelaxWeb relay / proxy с площадки
+    for host, port in [("hook.relaxweb.ru", 443), ("proxy.relaxdev.ru", 443), ("tgproxy.relaxdev.ru", 443)]:
+        _ok, _detail = await probe_tcp(host, port)
+        log.info("Проба %s:%s: %s", host, port, _detail)
+
     chosen = ""
     if candidates:
         results = await asyncio.gather(*(probe_proxy(value) for _name, value in candidates))
