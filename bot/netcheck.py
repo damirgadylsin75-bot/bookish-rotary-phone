@@ -209,10 +209,16 @@ async def log_telegram_network(settings: Settings) -> str:
     # Пробуем HTTP-запрос к tgproxy.relaxdev.ru:443
     try:
         import httpx
-        for test_url in ["https://tgproxy.relaxdev.ru", "https://proxy.relaxdev.ru"]:
+        for test_url in [
+            "https://tgproxy.relaxdev.ru",
+            "https://proxy.relaxdev.ru",
+            f"https://tgproxy.relaxdev.ru/bot{settings.bot_token}/getMe",
+            f"https://proxy.relaxdev.ru/bot{settings.bot_token}/getMe",
+        ]:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(test_url)
-                log.info("GET %s -> %s %s", test_url, resp.status_code, resp.headers.get("server", ""))
+                clean_url = test_url.replace(settings.bot_token, "BOT_TOKEN") if settings.bot_token else test_url
+                log.info("GET %s -> %s %s", clean_url, resp.status_code, resp.text[:60])
     except Exception as exc:
         log.info("Ошибка HTTP-пробы прокси: %s", exc)
 
