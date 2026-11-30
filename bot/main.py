@@ -14,6 +14,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramAPIError,
@@ -153,7 +154,16 @@ async def run() -> None:
     # Возвращает прокси, только если он реально доступен из контейнера.
     telegram_proxy = await log_telegram_network(settings)
 
+    api_server = (
+        TelegramAPIServer.from_base(settings.telegram_api_url)
+        if settings.telegram_api_url
+        else None
+    )
+    if api_server:
+        log.info("Используется эмулятор / кастомный Bot API сервер: %s", settings.telegram_api_url)
+
     session = AiohttpSession(
+        api=api_server or TelegramAPIServer.from_base("https://api.telegram.org"),
         timeout=30.0,
         proxy=telegram_proxy or None,
     )

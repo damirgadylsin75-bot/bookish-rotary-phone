@@ -102,6 +102,7 @@ class Settings:
     web_port: int = 0
     port_from_env: bool = False
     telegram_proxy: str = ""
+    telegram_api_url: str = ""
 
     @property
     def proxy_candidates(self) -> list[tuple[str, str]]:
@@ -196,6 +197,7 @@ class Settings:
             web_port=_port(web_port_raw, 0),
             port_from_env=bool(port_raw),
             telegram_proxy=_env_first(*PROXY_ENV_NAMES),
+            telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
         )
 
     def validate(self) -> list[str]:
