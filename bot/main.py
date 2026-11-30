@@ -52,10 +52,10 @@ log = logging.getLogger("bot")
 HEARTBEAT_INTERVAL = 15.0
 
 TELEGRAM_NETWORK_HINT = (
-    " На RelaxDev api.telegram.org доступен только по IPv6: включите TG_OPTION=1 и"
-    " нажмите «Пересобрать»/«Задеплоить» — «Перезапуск» не меняет сеть контейнера."
-    " Либо возьмите прокси платформы: «Переменные» → «Webhook / Proxy» →"
-    " «Получить адрес прокси» (платформа сама проставит HTTP_PROXY/HTTPS_PROXY)."
+    " api.telegram.org с серверов RelaxDev доступен только по IPv6, а этот контейнер"
+    " в сеть tg-net не попал (TG_OPTION=1 её не выдал). Рабочий путь — исходящий прокси"
+    " платформы: «Переменные» → «Webhook / Proxy» → «Получить адрес прокси»;"
+    " платформа сама проставит HTTP_PROXY/HTTPS_PROXY, после этого нужен редеплой."
 )
 
 COMMANDS = [
@@ -207,31 +207,28 @@ async def run() -> None:
         # На PaaS сеть до Telegram может подниматься с задержкой — несколько
         # попыток вместо мгновенного падения контейнера.
         me = None
-        for attempt in range(6):
+        attempt = 0
+        while me is None:
             try:
                 me = await bot.get_me()
-                break
             except TelegramUnauthorizedError:
                 raise SystemExit(
                     "Telegram отклонил BOT_TOKEN. Проверьте токен из @BotFather."
                 ) from None
             except (TelegramNetworkError, ProxyConnectionError) as exc:
-                if attempt >= 5:
-                    raise SystemExit(
-                        "Нет связи с Telegram: " + str(exc) + TELEGRAM_NETWORK_HINT
-                    ) from None
-                if attempt == 0:
+                attempt += 1
+                if attempt == 1 or attempt % 10 == 0:
                     log.warning(
                         "Нет связи с Telegram (%s). %s",
                         exc, TELEGRAM_NETWORK_HINT.strip(),
                     )
+                # Контейнер живёт и ждёт: сеть до Telegram может появиться позже
+                # (IPv6, прокси платформы). Падение контейнера только мешает.
+                delay = min(3 * attempt, 60)
                 log.warning(
-                    "Повтор подключения через %s c (попытка %s из 6)",
-                    3 * (attempt + 1), attempt + 2,
+                    "Повтор подключения через %s c (попытка %s)", delay, attempt + 1
                 )
-                await asyncio.sleep(3 * (attempt + 1))
-        if me is None:
-            raise SystemExit("Не удалось подключиться к Telegram.")
+                await asyncio.sleep(delay)
 
         app.configure(me.id, me.username or "")
         log.info("Подключён как @%s (id %s)", me.username, me.id)
