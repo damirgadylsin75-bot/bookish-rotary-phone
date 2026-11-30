@@ -1,0 +1,168 @@
+"""Асинхронный клиент к OpenAI-совместимому API (DeepSeek и аналоги)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import re
+from typing import Any
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+_VERSION_SUFFIX_RE = re.compile(r"/v\d+[A-Za-z0-9.-]*$")
+_404_HINT = (
+    " Проверьте LLM_BASE_URL/DEEPSEEK_BASE_URL: нужен OpenAI-совместимый адрес "
+    "(обычно вида https://.../v1)."
+)
+
+
+class AIError(RuntimeError):
+    """Ошибка обращения к модели (сеть, авторизация, лимиты, пустой ответ)."""
+
+
+class AIClient:
+    """Тонкая обёртка над /chat/completions с повторами и общим пулом соединений."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        timeout: float = 90.0,
+        max_retries: int = 2,
+    ) -> None:
+        self._model = model
+        self._max_retries = max_retries
+
+        base = base_url.rstrip("/")
+        # Большинство роутеров ждут .../v1/chat/completions. Если в базовом адресе
+        # версии нет, вторым кандидатом пробуем добавить /v1.
+        self._urls = [base + "/chat/completions"]
+        if not _VERSION_SUFFIX_RE.search(base):
+            self._urls.append(base + "/v1/chat/completions")
+
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=15.0, read=timeout),
+            limits=httpx.Limits(max_connections=30, max_keepalive_connections=10),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "pops-bot/1.0",
+            },
+            follow_redirects=True,
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 1200,
+    ) -> str:
+        """Возвращает текст ответа модели. Бросает AIError при неудаче."""
+        payload: dict[str, Any] = {
+            "model": model or self._model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+
+        last_error = "неизвестная ошибка"
+        attempt = 0
+        url_index = 0
+
+        while attempt <= self._max_retries:
+            url = self._urls[url_index]
+            try:
+                response = await self._client.post(url, json=payload)
+            except httpx.TimeoutException:
+                last_error = "таймаут ответа модели"
+            except httpx.TransportError as exc:
+                last_error = "сетевая ошибка: " + exc.__class__.__name__
+            else:
+                if response.status_code == 404 and url_index + 1 < len(self._urls):
+                    # Адрес без /v1 не подошёл — пробуем второй вариант.
+                    url_index += 1
+                    continue
+                if response.status_code >= 400:
+                    last_error = self._format_error(response)
+                    if (
+                        response.status_code in _RETRY_STATUSES
+                        and attempt < self._max_retries
+                    ):
+                        await self._sleep(attempt, response.headers.get("Retry-After"))
+                        attempt += 1
+                        continue
+                    raise AIError(self._with_hint(last_error))
+                try:
+                    data = response.json()
+                except ValueError:
+                    raise AIError("провайдер вернул не-JSON ответ") from None
+                content = self._extract_content(data)
+                if content:
+                    self._urls = [url]  # закрепляем рабочий адрес
+                    return content
+                last_error = "модель вернула пустой ответ"
+
+            attempt += 1
+            if attempt <= self._max_retries:
+                await self._sleep(attempt - 1)
+
+        raise AIError(self._with_hint(last_error))
+
+    # --- вспомогательное --------------------------------------------------
+    @staticmethod
+    def _with_hint(message: str) -> str:
+        return message + _404_HINT if "HTTP 404" in message else message
+
+    @staticmethod
+    async def _sleep(attempt: int, retry_after: str | None = None) -> None:
+        delay = 0.8 * (2**attempt) + random.uniform(0.0, 0.4)
+        if retry_after:
+            try:
+                delay = max(delay, min(float(retry_after), 10.0))
+            except ValueError:
+                pass
+        await asyncio.sleep(delay)
+
+    @staticmethod
+    def _extract_content(data: dict[str, Any]) -> str:
+        choices = data.get("choices") or []
+        if not isinstance(choices, list) or not choices:
+            return ""
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        message = first.get("message") or {}
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):  # некоторые провайдеры отдают части
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        return (content or "").strip()
+
+    @staticmethod
+    def _format_error(response: httpx.Response) -> str:
+        detail = ""
+        try:
+            body = response.json()
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, dict):
+                detail = str(error.get("message") or "")
+            elif isinstance(error, str):
+                detail = error
+            elif isinstance(body, dict):
+                detail = str(body.get("message") or "")
+        except ValueError:
+            detail = response.text[:300]
+        detail = detail.strip().replace("\n", " ")
+        suffix = (": " + detail[:300]) if detail else ""
+        return "HTTP " + str(response.status_code) + suffix

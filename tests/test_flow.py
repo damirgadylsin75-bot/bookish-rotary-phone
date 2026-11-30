@@ -1,0 +1,153 @@
+"""Сквозной тест логики ответа на заглушках Telegram и модели."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from aiogram.types import InlineKeyboardMarkup
+
+from bot.config import Settings
+from bot.handlers import BotApp
+from bot.memory import ChatMemory
+
+TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+FENCE = "\x60" * 3
+
+
+class FakeBot:
+    """Минимальная заглушка Bot: запоминает исходящие вызовы."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, Any]] = []
+        self.actions: list[Any] = []
+        self.reactions: list[dict[str, Any]] = []
+
+    async def send_chat_action(self, chat_id: int, action: Any, **kwargs: Any) -> bool:
+        self.actions.append(action)
+        return True
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> bool:
+        self.sent.append((text, kwargs.get("reply_markup")))
+        return True
+
+    async def set_message_reaction(self, **kwargs: Any) -> bool:
+        self.reactions.append(kwargs)
+        return True
+
+
+class FakeAI:
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.calls: list[list[dict[str, str]]] = []
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        self.calls.append(messages)
+        await asyncio.sleep(0.01)  # имитируем сетевой запрос к модели
+        return self.answer
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return replace(
+        Settings.load(),
+        bot_token=TOKEN,
+        ai_api_key="test-key",
+        data_dir=tmp_path,
+        rate_limit_per_min=100,
+        history_messages=10,
+    )
+
+
+async def _make_app(tmp_path: Path, answer: str) -> tuple[BotApp, FakeBot, FakeAI, ChatMemory]:
+    app = BotApp(_settings(tmp_path), ai=FakeAI(answer), memory=ChatMemory(tmp_path / "flow.sqlite3"))
+    await app.memory.open()
+    bot = FakeBot()
+    app.bind(bot)  # type: ignore[arg-type]
+    app.configure(123456789, "test_bot")
+    return app, bot, app.ai, app.memory  # type: ignore[return-value]
+
+
+def test_process_sends_answer_with_buttons_and_stores_memory(tmp_path: Path) -> None:
+    answer = (
+        "Привет!\n"
+        + FENCE
+        + 'tg\n{"text": "<b>Чем помочь?</b>", '
+        + '"buttons": [[{"text": "Код", "data": "код"}, {"text": "Текст", "data": "текст"}]], '
+        + '"reaction": "🔥"}\n'
+        + FENCE
+    )
+
+    async def scenario() -> None:
+        app, bot, ai, memory = await _make_app(tmp_path, answer)
+        try:
+            await app._process(
+                chat_id=1, user_id=1, username="user", first_name="Вася",
+                text="привет", reply_to=None,
+            )
+            await asyncio.sleep(0)
+
+            assert bot.sent, "бот должен отправить ответ"
+            text, markup = bot.sent[-1]
+            assert "<b>Чем помочь?</b>" in text
+            assert isinstance(markup, InlineKeyboardMarkup)
+            assert markup.inline_keyboard[0][0].callback_data == "код"
+            assert bot.actions, "должен быть показан статус «печатает»"
+
+            history = await memory.recent(1, 10)
+            assert [row["role"] for row in history] == ["user", "assistant"]
+            assert history[0]["content"] == "привет"
+
+            sent_messages = ai.calls[0]
+            assert sent_messages[0]["role"] == "system"
+            assert "Кнопки и интерактив" in sent_messages[0]["content"]
+            assert sent_messages[-1] == {"role": "user", "content": "привет"}
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_process_splits_long_answer(tmp_path: Path) -> None:
+    answer = "\n".join("Строка " + str(index) for index in range(500))
+
+    async def scenario() -> None:
+        app, bot, _, memory = await _make_app(tmp_path, answer)
+        try:
+            await app._process(
+                chat_id=2, user_id=2, username=None, first_name=None,
+                text="дай длинный текст", reply_to=None,
+            )
+            assert len(bot.sent) >= 2
+            assert all(len(text) <= 4096 for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_allowed_users_restriction(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        app = BotApp(
+            replace(_settings(tmp_path), allowed_user_ids=frozenset({999})),
+            ai=FakeAI("не должно дойти"),
+            memory=ChatMemory(tmp_path / "flow2.sqlite3"),
+        )
+        await app.memory.open()
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        try:
+            await app._process(
+                chat_id=3, user_id=3, username=None, first_name=None,
+                text="привет", reply_to=None,
+            )
+            assert bot.sent and "закрытом режиме" in bot.sent[0][0]
+            assert app.ai.calls == []  # type: ignore[union-attr]
+        finally:
+            await app.aclose()
+            await app.memory.close()
+
+    asyncio.run(scenario())

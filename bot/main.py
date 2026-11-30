@@ -1,0 +1,246 @@
+"""Точка входа: конфигурация, запуск polling или webhook, корректное завершение."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramNetworkError,
+    TelegramUnauthorizedError,
+)
+from aiogram.types import BotCommand
+
+from . import __version__
+from .config import Settings
+from .deepseek import AIClient
+from .handlers import BotApp
+from .memory import ChatMemory
+from .webserver import run_health_server
+
+log = logging.getLogger("bot")
+
+HEARTBEAT_INTERVAL = 15.0
+
+COMMANDS = [
+    BotCommand(command="start", description="Начать / приветствие"),
+    BotCommand(command="help", description="Что я умею"),
+    BotCommand(command="memory", description="Что я помню"),
+    BotCommand(command="reset", description="Очистить память"),
+    BotCommand(command="ping", description="Проверка связи"),
+]
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level, logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+
+async def heartbeat_loop(path: Path, stop: asyncio.Event) -> None:
+    """Пишет время в data/heartbeat — по нему Docker понимает, что бот жив."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    while not stop.is_set():
+        try:
+            path.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            log.debug("Не удалось записать heartbeat")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=HEARTBEAT_INTERVAL)
+        except TimeoutError:
+            pass
+
+
+async def set_commands(bot: Bot) -> None:
+    with contextlib.suppress(Exception):
+        await bot.set_my_commands(COMMANDS)
+
+
+async def run_webhook(settings: Settings, dp: Dispatcher, bot: Bot) -> None:
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+    from aiohttp import web
+
+    app = web.Application()
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "version": __version__})
+
+    app.router.add_get("/health", health)
+    app.router.add_get("/healthz", health)
+    SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=settings.webhook_secret or None,
+    ).register(app, path=settings.webhook_path)
+    setup_application(app, dp, bot=bot)
+
+    listen_port = settings.web_port or settings.port
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, settings.host, listen_port)
+    await site.start()
+    url = settings.webhook_base_url + settings.webhook_path
+    await bot.set_webhook(
+        url=url,
+        secret_token=settings.webhook_secret or None,
+        allowed_updates=dp.resolve_used_update_types(),
+        drop_pending_updates=True,
+    )
+    log.info("Webhook запущен: %s (слушаю %s:%s)", url, settings.host, listen_port)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(sig, stop.set)
+    try:
+        await stop.wait()
+    finally:
+        with contextlib.suppress(Exception):
+            await bot.delete_webhook()
+        with contextlib.suppress(Exception):
+            await runner.cleanup()
+
+
+async def run() -> None:
+    settings = Settings.load()
+    setup_logging(settings.log_level)
+
+    problems = settings.validate()
+    if problems:
+        raise SystemExit("Ошибка конфигурации:\n  - " + "\n  - ".join(problems))
+
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    log.info(
+        "Запуск pops-bot %s: модель %s, режим %s",
+        __version__, settings.ai_model, settings.mode,
+    )
+
+    stop = asyncio.Event()
+
+    # HTTP-сервер здоровья (RelaxDev: WEB_PORT=8080). Ошибка порта не критична.
+    health_task: asyncio.Task[Any] | None = None
+    if settings.mode == "polling" and settings.http_port:
+        health_task = asyncio.create_task(run_health_server(settings, stop))
+        await asyncio.sleep(0)
+
+    session = AiohttpSession(proxy=settings.telegram_proxy) if settings.telegram_proxy else None
+    bot = Bot(
+        settings.bot_token,
+        session=session,
+        default=DefaultBotProperties(
+            parse_mode=ParseMode.HTML,
+            link_preview_is_disabled=True,
+        ),
+    )
+    memory = ChatMemory(settings.db_path)
+    ai = AIClient(
+        api_key=settings.ai_api_key,
+        base_url=settings.ai_base_url,
+        model=settings.ai_model,
+        timeout=settings.ai_timeout,
+        max_retries=settings.ai_max_retries,
+    )
+    app = BotApp(settings, ai, memory)
+    app.bind(bot)
+
+    try:
+        await memory.open()
+
+        # На PaaS сеть до Telegram может подниматься с задержкой — несколько
+        # попыток вместо мгновенного падения контейнера.
+        me = None
+        for attempt in range(6):
+            try:
+                me = await bot.get_me()
+                break
+            except TelegramUnauthorizedError:
+                raise SystemExit(
+                    "Telegram отклонил BOT_TOKEN. Проверьте токен из @BotFather."
+                ) from None
+            except TelegramNetworkError as exc:
+                if attempt >= 5:
+                    raise SystemExit(
+                        "Нет связи с Telegram (проверьте сеть/прокси): " + str(exc)
+                    ) from None
+                log.warning(
+                    "Нет связи с Telegram (%s). Повтор через %s c",
+                    exc, 3 * (attempt + 1),
+                )
+                await asyncio.sleep(3 * (attempt + 1))
+        if me is None:
+            raise SystemExit("Не удалось подключиться к Telegram.")
+
+        app.configure(me.id, me.username or "")
+        log.info("Подключён как @%s (id %s)", me.username, me.id)
+        await set_commands(bot)
+
+        dp = Dispatcher()
+        dp.include_router(app.router)
+
+        heartbeat = asyncio.create_task(heartbeat_loop(settings.heartbeat_path, stop))
+        try:
+            if settings.mode == "webhook":
+                await run_webhook(settings, dp, bot)
+            else:
+                # Сбрасываем апдейты, накопившиеся пока бот лежал: иначе он ответит
+                # на старые сообщения. Так работает во всех версиях aiogram 3.x.
+                with contextlib.suppress(TelegramAPIError):
+                    await bot.delete_webhook(drop_pending_updates=True)
+                await dp.start_polling(
+                    bot,
+                    allowed_updates=dp.resolve_used_update_types(),
+                )
+        finally:
+            stop.set()
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
+            await app.aclose()
+            await ai.close()
+            await memory.close()
+            log.info("Бот остановлен")
+    finally:
+        stop.set()
+        if health_task is not None:
+            health_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await health_task
+        with contextlib.suppress(Exception):
+            await ai.close()
+        with contextlib.suppress(Exception):
+            await memory.close()
+        with contextlib.suppress(Exception):
+            await bot.session.close()
+
+
+def main() -> None:
+    try:
+        asyncio.run(run())
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        log.info("Остановлено пользователем")
+    except Exception:
+        log.exception("Фатальная ошибка")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

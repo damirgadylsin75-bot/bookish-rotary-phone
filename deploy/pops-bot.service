@@ -1,0 +1,26 @@
+[Unit]
+Description=pops — Telegram-бот на DeepSeek
+Documentation=file:/opt/pops/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pops
+Group=pops
+WorkingDirectory=/opt/pops
+EnvironmentFile=/opt/pops/.env
+ExecStart=/opt/pops/.venv/bin/python -m bot.main
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Минимальные права: сервису нужен только свой каталог
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/pops/data
+
+[Install]
+WantedBy=multi-user.target
