@@ -82,9 +82,11 @@ class AIClient:
             "model": model or self._model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "stream": False,
         }
+        # 0 или меньше — не ограничиваем длину ответа: пусть решает провайдер.
+        if max_tokens and max_tokens > 0:
+            payload["max_tokens"] = max_tokens
 
         last_error = "неизвестная ошибка"
         attempt = 0
@@ -130,14 +132,14 @@ class AIClient:
                 # вернуть пустой content: тогда поднимаем max_tokens и пробуем
                 # ещё раз, вместо того чтобы показывать пользователю ошибку.
                 finish = self._finish_reason(data)
-                if payload["max_tokens"] < _MAX_TOKENS_CEILING and finish == "length":
-                    payload["max_tokens"] = min(
-                        payload["max_tokens"] * 2, _MAX_TOKENS_CEILING
-                    )
+                budget = int(payload.get("max_tokens") or 0)
+                if finish == "length" and 0 < budget < _MAX_TOKENS_CEILING:
+                    budget = min(budget * 2, _MAX_TOKENS_CEILING)
+                    payload["max_tokens"] = budget
                     log.info(
                         "Пустой ответ: израсходован лимит (%s). Пробую max_tokens=%s",
                         finish,
-                        payload["max_tokens"],
+                        budget,
                     )
                     continue
                 last_error = "модель вернула пустой ответ"
