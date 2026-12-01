@@ -40,6 +40,11 @@ class AIClient:
         self._max_retries = max_retries
 
         base = base_url.rstrip("/")
+        # Частая ошибка настройки: в базовый адрес вставляют полный эндпоинт.
+        for _tail in ("/chat/completions", "/completions", "/models"):
+            if base.endswith(_tail):
+                base = base[: -len(_tail)]
+                break
         # Большинство роутеров ждут .../v1/chat/completions. Пробуем оба варианта:
         # и как есть, и с добавленным /v1, — чтобы не гадать по настройкам.
         candidates = [base + "/chat/completions"]
