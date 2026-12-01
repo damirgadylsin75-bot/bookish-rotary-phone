@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -92,6 +93,38 @@ async def heartbeat_loop(path: Path, stop: asyncio.Event) -> None:
             pass
 
 
+async def log_ai_endpoint(settings: Settings) -> None:
+    """Показывает, какие адрес/модель/ключ реально пришли из окружения."""
+    base = settings.ai_base_url.rstrip("/")
+    key = settings.ai_api_key
+    if key == "auto-generated-stub-for-build":
+        key_note = "заглушка платформы вместо значения"
+    elif key:
+        key_note = "задан, длина " + str(len(key))
+    else:
+        key_note = "не задан"
+    log.info(
+        "Модель: %s | адрес: %s | ключ: %s",
+        settings.ai_model or "(не задан)",
+        base or "(не задан)",
+        key_note,
+    )
+    if not base.startswith("http"):
+        log.warning("Адрес модели не URL — LLM_BASE_URL/DEEPSEEK_BASE_URL задан неверно.")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            resp = await client.get(base + "/models")
+        log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
+        if resp.status_code == 404:
+            log.warning(
+                "По этому адресу нет OpenAI-совместимого API: обычно нужен .../v1 "
+                "(например https://api.tokenrouter.com/v1)."
+            )
+    except httpx.HTTPError as exc:
+        log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
+
+
 async def set_commands(bot: Bot) -> None:
     with contextlib.suppress(Exception):
         await bot.set_my_commands(COMMANDS)
@@ -167,6 +200,7 @@ async def run() -> None:
 
     # Диагностика сети уже после того, как порт занят: платформа видит живой сервис.
     # Возвращает прокси, только если он реально доступен из контейнера.
+    await log_ai_endpoint(settings)
     telegram_proxy = await log_telegram_network(settings)
 
     api_server = (

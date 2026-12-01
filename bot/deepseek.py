@@ -40,11 +40,12 @@ class AIClient:
         self._max_retries = max_retries
 
         base = base_url.rstrip("/")
-        # Большинство роутеров ждут .../v1/chat/completions. Если в базовом адресе
-        # версии нет, вторым кандидатом пробуем добавить /v1.
-        self._urls = [base + "/chat/completions"]
+        # Большинство роутеров ждут .../v1/chat/completions. Пробуем оба варианта:
+        # и как есть, и с добавленным /v1, — чтобы не гадать по настройкам.
+        candidates = [base + "/chat/completions"]
         if not _VERSION_SUFFIX_RE.search(base):
-            self._urls.append(base + "/v1/chat/completions")
+            candidates.append(base + "/v1/chat/completions")
+        self._urls = list(dict.fromkeys(candidates))
 
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=15.0, read=timeout),
@@ -95,7 +96,7 @@ class AIClient:
                     url_index += 1
                     continue
                 if response.status_code >= 400:
-                    last_error = self._format_error(response)
+                    last_error = self._format_error(response) + " (" + url + ")"
                     if (
                         response.status_code in _RETRY_STATUSES
                         and attempt < self._max_retries
