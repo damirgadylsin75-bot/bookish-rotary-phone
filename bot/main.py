@@ -94,7 +94,7 @@ async def heartbeat_loop(path: Path, stop: asyncio.Event) -> None:
 
 
 async def log_ai_endpoint(settings: Settings) -> None:
-    """Показывает, какие адрес/модель/ключ реально пришли из окружения."""
+    """Показывает адрес/модель/ключ из окружения и проверяет доступ к модели."""
     base = settings.ai_base_url.rstrip("/")
     key = settings.ai_api_key
     if key == "auto-generated-stub-for-build":
@@ -109,76 +109,84 @@ async def log_ai_endpoint(settings: Settings) -> None:
         base or "(не задан)",
         key_note,
     )
-    if not base.startswith("http"):
-        log.warning("Адрес модели не URL — LLM_BASE_URL/DEEPSEEK_BASE_URL задан неверно.")
+    if not base.startswith("http") or not key:
+        log.warning(
+            "Модель не настроена: нужны LLM_BASE_URL (вид https://.../v1) и LLM_API_KEY."
+        )
         return
-    headers = {"Authorization": "Bearer " + key} if key else {}
+
+    ids: list[str] = []
     try:
         async with httpx.AsyncClient(
-            timeout=30.0, follow_redirects=True, headers=headers
+            timeout=30.0,
+            follow_redirects=True,
+            headers={"Authorization": "Bearer " + key},
         ) as client:
-            resp = None
-            for _try in range(2):
-                try:
-                    resp = await client.get(base + "/models")
-                    break
-                except httpx.HTTPError as exc:
-                    log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
-            if resp is None:
-                return
-        log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
-        if resp.status_code == 404:
-            log.warning(
-                "По этому адресу нет OpenAI-совместимого API: обычно нужен .../v1 "
-                "(например https://api.tokenrouter.com/v1)."
-            )
-        elif resp.status_code == 200:
             try:
-                data = resp.json()
-            except ValueError:
-                data = {}
-            items = data.get("data") if isinstance(data, dict) else None
-            ids = [
-                str(item.get("id"))
-                for item in (items or [])
-                if isinstance(item, dict) and item.get("id")
-            ]
-            log.info(
-                "Моделей доступно: %s: %s",
-                len(ids),
-                ", ".join(ids)[:1200] or "(пусто)",
-            )
-            if ids and settings.ai_model not in ids:
-                log.warning(
-                    "Модели %s нет в списке доступных — задайте LLM_MODEL из списка выше.",
-                    settings.ai_model,
+                resp = await client.get(base + "/models")
+            except httpx.HTTPError as exc:
+                log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
+                return
+            log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
+            if resp.status_code == 200:
+                ids = _model_ids(resp)
+                highlights = [
+                    m for m in ids if "deepseek" in m.lower() or "free" in m.lower()
+                ]
+                log.info(
+                    "Моделей доступно: %s. deepseek/free: %s",
+                    len(ids),
+                    ", ".join(highlights)[:600] or "(нет)",
                 )
-        elif resp.status_code in (401, 403):
-            log.warning(
-                "Ключ модели не принят (HTTP %s): проверьте LLM_API_KEY в переменных.",
-                resp.status_code,
-            )
-        if resp.status_code == 200:
-            probes = [settings.ai_model]
-            probes += [m for m in ids if "free" in m.lower()][:2]
-            for model in dict.fromkeys(probes):
-                payload = {
-                    "model": model,
-                    "messages": [{"role": "user", "content": "ping"}],
-                    "max_tokens": 1,
-                    "stream": False,
-                }
-                try:
-                    probe = await client.post(
-                        base + "/chat/completions", json=payload
+                if ids and settings.ai_model not in ids:
+                    log.warning(
+                        "Модели %s нет в списке — задайте LLM_MODEL из списка выше.",
+                        settings.ai_model,
                     )
-                except httpx.HTTPError as exc:
-                    log.warning("Тест модели %s: %s", model, exc.__class__.__name__)
-                    continue
-                text = (probe.text or "")[:160].replace("\n", " ")
-                log.info("Тест модели %s: HTTP %s %s", model, probe.status_code, text)
+            elif resp.status_code == 404:
+                log.warning(
+                    "По этому адресу нет OpenAI-совместимого API: обычно нужен .../v1."
+                )
+            elif resp.status_code in (401, 403):
+                log.warning("Ключ модели не принят (HTTP %s).", resp.status_code)
+            if ids:
+                await _probe_chat(client, base, settings.ai_model)
     except httpx.HTTPError as exc:
-        log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
+        log.warning("Проверка модели: %s", exc.__class__.__name__)
+
+
+def _model_ids(resp: httpx.Response) -> list[str]:
+    """Идентификаторы моделей из ответа /models."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return []
+    items = data.get("data") if isinstance(data, dict) else None
+    return [
+        str(item.get("id"))
+        for item in (items or [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+
+
+async def _probe_chat(client: httpx.AsyncClient, base: str, model: str) -> None:
+    """Пробный запрос: сразу видно, принимает ли роутер наш LLM_MODEL."""
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "stream": False,
+    }
+    try:
+        probe = await client.post(base + "/chat/completions", json=payload)
+    except httpx.HTTPError as exc:
+        log.warning("Тест модели %s: %s", model, exc.__class__.__name__)
+        return
+    text = (probe.text or "")[:200].replace(chr(10), " ")
+    if probe.status_code == 200:
+        log.info("Тест модели %s: HTTP 200 — модель отвечает", model)
+    else:
+        log.warning("Тест модели %s: HTTP %s %s", model, probe.status_code, text)
 
 
 async def set_commands(bot: Bot) -> None:
