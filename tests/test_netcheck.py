@@ -83,15 +83,21 @@ def test_dead_relaxdev_proxy_does_not_mask_platform_proxy(monkeypatch) -> None:
     async def fake_probe_tcp(_host, _port, timeout=4.0):
         return True, "ok (0.1 c)"
 
-    async def fake_probe_proxy(proxy, timeout=4.0):
+    async def fake_find_proxy_port(proxy, timeout=3.0):
         if "dead" in proxy:
-            return False, "ошибка OSError"
-        return True, "ok (0.1 c)"
+            return False, "не отвечает ни один порт", 0
+        return True, "ok на порту 8080", 8080
+
+    async def fake_probe_connect(host, port, target="api.telegram.org:443", timeout=8.0):
+        if "platform" in host:
+            return True, "HTTP/1.1 200 Connection established"
+        return False, "HTTP/1.1 404 Not Found"
 
     monkeypatch.setattr(netcheck.socket, "getaddrinfo", fake_getaddrinfo)
     monkeypatch.setattr(netcheck, "_probe", fake_probe)
     monkeypatch.setattr(netcheck, "probe_tcp", fake_probe_tcp)
-    monkeypatch.setattr(netcheck, "probe_proxy", fake_probe_proxy)
+    monkeypatch.setattr(netcheck, "find_proxy_port", fake_find_proxy_port)
+    monkeypatch.setattr(netcheck, "probe_connect", fake_probe_connect)
     monkeypatch.setattr(netcheck, "container_global_ipv6", lambda: ["2001:db8::1"])
 
     chosen = asyncio.run(netcheck.log_telegram_network(settings))
@@ -118,13 +124,17 @@ def test_no_reachable_proxy_returns_empty(monkeypatch) -> None:
     async def fake_probe_tcp(_host, _port, timeout=4.0):
         return False, "ошибка TimeoutError"
 
-    async def fake_probe_proxy(_proxy, timeout=4.0):
-        return False, "ошибка OSError"
+    async def fake_find_proxy_port(_proxy, timeout=3.0):
+        return False, "не отвечает ни один порт", 0
+
+    async def fake_probe_connect(host, port, target="api.telegram.org:443", timeout=8.0):
+        return False, "нет TCP: OSError"
 
     monkeypatch.setattr(netcheck.socket, "getaddrinfo", fake_getaddrinfo)
     monkeypatch.setattr(netcheck, "_probe", fake_probe)
     monkeypatch.setattr(netcheck, "probe_tcp", fake_probe_tcp)
-    monkeypatch.setattr(netcheck, "probe_proxy", fake_probe_proxy)
+    monkeypatch.setattr(netcheck, "find_proxy_port", fake_find_proxy_port)
+    monkeypatch.setattr(netcheck, "probe_connect", fake_probe_connect)
     monkeypatch.setenv("TG_OPTION", "1")
     monkeypatch.setattr(netcheck, "container_global_ipv6", lambda: [])
 

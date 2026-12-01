@@ -47,6 +47,9 @@ MAX_INPUT_CHARS = 4000
 SUMMARY_BATCH_LIMIT = 48
 SUMMARY_DIALOG_CHARS = 12000
 
+# Кнопки с готовым ответом: отвечаем сразу, не тратя запрос к модели.
+STATIC_CALLBACKS = {"расскажи, что ты умеешь", "что ты умеешь"}
+
 
 @asynccontextmanager
 async def typing_indicator(bot: Bot, chat_id: int):
@@ -140,8 +143,8 @@ class BotApp:
             "Отвечаю на вопросы, пишу и объясняю код, помогаю с текстами и идеями.\n"
             "Умею <b>кнопки</b>, цитаты, спойлеры и аккуратное форматирование — "
             "попробуй кнопки ниже или просто напиши сообщение.\n\n"
-            "Память включена: я помню контекст беседы и важные детали.\n\n"
-            "/help — что я умею\n"
+            + self._memory_line()
+            + "\n\n/help — что я умею\n"
             "/memory — что я помню\n"
             "/reset — очистить память"
         )
@@ -156,22 +159,45 @@ class BotApp:
         )
         await message.answer(text, reply_markup=markup)
 
-    async def on_help(self, message: Message) -> None:
-        text = (
-            "<b>Что я умею</b>\n"
-            "• отвечаю на вопросы и объясняю сложное простыми словами\n"
-            "• пишу и разбираю код — от скрипта до архитектуры\n"
-            "• сочиняю тексты, письма, посты и идеи\n"
-            "• делаю кнопки и клавиатуры прямо в чате\n"
-            "• помню контекст беседы и детали о тебе\n\n"
-            "<b>Команды</b>\n"
-            "/start — приветствие\n"
-            "/help — эта справка\n"
-            "/memory — что я помню об этом чате\n"
-            "/reset — очистить память\n"
-            "/ping — проверка связи\n\n"
-            "Просто напиши вопрос — и поехали 🙂"
+    def _memory_line(self) -> str:
+        """Честная строка про память: зависит от HISTORY_MESSAGES."""
+        if self.settings.history_messages > 0:
+            return "Память включена: я помню контекст беседы и важные детали."
+        return (
+            "Память выключена: отвечаю только на текущее сообщение, "
+            "прошлые реплики не учитываю."
         )
+
+    def _help_text(self) -> str:
+        """Справка о возможностях — одна и та же для /help и для кнопки."""
+        lines = [
+            "<b>Что я умею</b>",
+            "• отвечаю на вопросы и объясняю сложное простыми словами",
+            "• пишу и разбираю код — от скрипта до архитектуры",
+            "• сочиняю тексты, письма, посты и идеи",
+            "• делаю кнопки и клавиатуры прямо в чате",
+        ]
+        if self.settings.history_messages > 0:
+            lines.append("• помню контекст беседы и детали о тебе")
+        else:
+            lines.append("• память выключена: каждое сообщение разбираю отдельно")
+        lines.extend(
+            [
+                "",
+                "<b>Команды</b>",
+                "/start — приветствие",
+                "/help — эта справка",
+                "/memory — что я помню об этом чате",
+                "/reset — очистить память",
+                "/ping — проверка связи",
+                "",
+                "Просто напиши вопрос — и поехали 🙂",
+            ]
+        )
+        return "\n".join(lines)
+
+    async def on_help(self, message: Message) -> None:
+        text = self._help_text()
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -279,6 +305,10 @@ class BotApp:
             await self._handle_system(bot, message, data[4:])
             return
         if call.from_user is None or call.from_user.is_bot:
+            return
+        # Навигационные кнопки — мгновенный текст, без запроса к модели.
+        if data.lower() in STATIC_CALLBACKS:
+            await self._edit_message(bot, message, self._help_text(), None)
             return
         await self._process(
             chat_id=message.chat.id,
