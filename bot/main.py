@@ -112,14 +112,43 @@ async def log_ai_endpoint(settings: Settings) -> None:
     if not base.startswith("http"):
         log.warning("Адрес модели не URL — LLM_BASE_URL/DEEPSEEK_BASE_URL задан неверно.")
         return
+    headers = {"Authorization": "Bearer " + key} if key else {}
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=15.0, follow_redirects=True, headers=headers
+        ) as client:
             resp = await client.get(base + "/models")
         log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
         if resp.status_code == 404:
             log.warning(
                 "По этому адресу нет OpenAI-совместимого API: обычно нужен .../v1 "
                 "(например https://api.tokenrouter.com/v1)."
+            )
+        elif resp.status_code == 200:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            items = data.get("data") if isinstance(data, dict) else None
+            ids = [
+                str(item.get("id"))
+                for item in (items or [])
+                if isinstance(item, dict) and item.get("id")
+            ]
+            log.info(
+                "Моделей доступно: %s%s",
+                len(ids),
+                (" — например: " + ", ".join(ids[:6])) if ids else "",
+            )
+            if ids and settings.ai_model not in ids:
+                log.warning(
+                    "Модели %s нет в списке доступных — задайте LLM_MODEL из списка выше.",
+                    settings.ai_model,
+                )
+        elif resp.status_code in (401, 403):
+            log.warning(
+                "Ключ модели не принят (HTTP %s): проверьте LLM_API_KEY в переменных.",
+                resp.status_code,
             )
     except httpx.HTTPError as exc:
         log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
