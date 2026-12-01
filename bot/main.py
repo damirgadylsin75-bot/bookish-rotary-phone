@@ -150,6 +150,18 @@ async def log_ai_endpoint(settings: Settings) -> None:
                 "Ключ модели не принят (HTTP %s): проверьте LLM_API_KEY в переменных.",
                 resp.status_code,
             )
+        if resp.status_code == 200:
+            payload = {
+                "model": settings.ai_model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+                "stream": False,
+            }
+            probe = await client.post(base + "/chat/completions", json=payload)
+            text = (probe.text or "")[:200].replace("\n", " ")
+            log.info(
+                "Тест chat/completions: HTTP %s %s", probe.status_code, text
+            )
     except httpx.HTTPError as exc:
         log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
 
