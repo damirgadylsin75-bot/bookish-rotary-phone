@@ -13,6 +13,8 @@ import httpx
 log = logging.getLogger(__name__)
 
 _RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+# Потолок, до которого поднимаем max_tokens, если модель вернула пустой ответ.
+_MAX_TOKENS_CEILING = 8000
 _VERSION_SUFFIX_RE = re.compile(r"/v\d+[A-Za-z0-9.-]*$")
 _404_HINT = (
     " Проверьте LLM_BASE_URL/DEEPSEEK_BASE_URL: нужен OpenAI-совместимый адрес "
@@ -38,6 +40,7 @@ class AIClient:
     ) -> None:
         self._model = model
         self._max_retries = max_retries
+        self._timeout = timeout
 
         base = base_url.rstrip("/")
         # Частая ошибка настройки: в базовый адрес вставляют полный эндпоинт.
@@ -92,7 +95,12 @@ class AIClient:
             try:
                 response = await self._client.post(url, json=payload)
             except httpx.TimeoutException:
-                last_error = "таймаут ответа модели"
+                # Повтор только удвоит ожидание: сообщаем сразу и понятно.
+                raise AIError(
+                    "модель не ответила за "
+                    + str(int(self._timeout))
+                    + " с. Попробуй ещё раз или сформулируй короче"
+                ) from None
             except httpx.TransportError as exc:
                 last_error = "сетевая ошибка: " + exc.__class__.__name__
             else:
@@ -118,7 +126,23 @@ class AIClient:
                 if content:
                     self._urls = [url]  # закрепляем рабочий адрес
                     return content
+                # Думающая модель может потратить весь лимит на размышления и
+                # вернуть пустой content: тогда поднимаем max_tokens и пробуем
+                # ещё раз, вместо того чтобы показывать пользователю ошибку.
+                finish = self._finish_reason(data)
+                if payload["max_tokens"] < _MAX_TOKENS_CEILING and finish == "length":
+                    payload["max_tokens"] = min(
+                        payload["max_tokens"] * 2, _MAX_TOKENS_CEILING
+                    )
+                    log.info(
+                        "Пустой ответ: израсходован лимит (%s). Пробую max_tokens=%s",
+                        finish,
+                        payload["max_tokens"],
+                    )
+                    continue
                 last_error = "модель вернула пустой ответ"
+                if finish:
+                    last_error += " (finish_reason=" + str(finish) + ")"
 
             attempt += 1
             if attempt <= self._max_retries:
@@ -140,6 +164,15 @@ class AIClient:
             except ValueError:
                 pass
         await asyncio.sleep(delay)
+
+    @staticmethod
+    def _finish_reason(data: dict[str, Any]) -> str:
+        """finish_reason первого варианта ответа: length — упёрлись в лимит."""
+        choices = data.get("choices") or []
+        if not isinstance(choices, list) or not choices:
+            return ""
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        return str(first.get("finish_reason") or "")
 
     @staticmethod
     def _extract_content(data: dict[str, Any]) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import sys
 import time
@@ -149,7 +150,7 @@ async def log_ai_endpoint(settings: Settings) -> None:
                 )
             elif resp.status_code in (401, 403):
                 log.warning("Ключ модели не принят (HTTP %s).", resp.status_code)
-            if ids:
+            if ids and key and os.getenv("AI_SELFTEST") == "1":
                 await _probe_chat(client, base, settings.ai_model)
     except httpx.HTTPError as exc:
         log.warning("Проверка модели: %s", exc.__class__.__name__)
