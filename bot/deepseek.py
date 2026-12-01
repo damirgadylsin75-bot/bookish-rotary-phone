@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import random
 import re
 from typing import Any
@@ -20,6 +22,23 @@ _404_HINT = (
     " Проверьте LLM_BASE_URL/DEEPSEEK_BASE_URL: нужен OpenAI-совместимый адрес "
     "(обычно вида https://.../v1)."
 )
+
+
+def _load_extra_params() -> dict[str, Any]:
+    """AI_EXTRA_PARAMS — JSON-объект с полями, которые надо добавить в запрос."""
+    raw = os.getenv("AI_EXTRA_PARAMS", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        log.warning("AI_EXTRA_PARAMS — не JSON, игнорирую: %s", raw[:80])
+        return {}
+    if not isinstance(parsed, dict):
+        log.warning("AI_EXTRA_PARAMS должен быть JSON-объектом, игнорирую")
+        return {}
+    log.info("Дополнительные поля запроса к модели: %s", sorted(parsed))
+    return parsed
 
 
 class AIError(RuntimeError):
@@ -41,6 +60,7 @@ class AIClient:
         self._model = model
         self._max_retries = max_retries
         self._timeout = timeout
+        self._extra = _load_extra_params()
 
         base = base_url.rstrip("/")
         # Частая ошибка настройки: в базовый адрес вставляют полный эндпоинт.
@@ -87,6 +107,8 @@ class AIClient:
         # 0 или меньше — не ограничиваем длину ответа: пусть решает провайдер.
         if max_tokens and max_tokens > 0:
             payload["max_tokens"] = max_tokens
+        # Дополнительные поля запроса (например отключение «думания») — из env.
+        payload.update(self._extra)
 
         last_error = "неизвестная ошибка"
         attempt = 0

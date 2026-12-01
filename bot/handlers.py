@@ -362,11 +362,13 @@ class BotApp:
         plain = html_to_plain(reply.text) or "(пустой ответ)"
         await self.memory.add_message(chat_id, user_id, "assistant", plain)
         await self._send_reply(chat_id, reply, reply_to)
-        self._schedule_summary(chat_id)
+        if self.settings.history_messages > 0:
+            self._schedule_summary(chat_id)
 
     async def _build_context(self, chat_id: int) -> list[dict[str, str]]:
-        history = await self.memory.recent(chat_id, self.settings.history_messages)
-        summary = await self.memory.summary(chat_id)
+        keep = self.settings.history_messages
+        history = await self.memory.recent(chat_id, max(1, keep))
+        summary = await self.memory.summary(chat_id) if keep > 0 else ""
         messages: list[dict[str, str]] = [{"role": "system", "content": self.system_prompt}]
         if summary:
             messages.append({"role": "system", "content": memory_header(summary)})

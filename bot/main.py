@@ -151,7 +151,16 @@ async def log_ai_endpoint(settings: Settings) -> None:
             elif resp.status_code in (401, 403):
                 log.warning("Ключ модели не принят (HTTP %s).", resp.status_code)
             if ids and key and os.getenv("AI_SELFTEST") == "1":
-                await _probe_chat(client, base, settings.ai_model)
+                variants = [
+                    ("как есть", {}),
+                    ("reasoning off", {"reasoning": {"enabled": False}}),
+                    ("thinking off", {"thinking": {"type": "disabled"}}),
+                    ("enable_thinking off", {"enable_thinking": False}),
+                ]
+                for label, extra in variants:
+                    await _probe_chat(
+                        client, base, settings.ai_model, extra, label
+                    )
     except httpx.HTTPError as exc:
         log.warning("Проверка модели: %s", exc.__class__.__name__)
 
@@ -170,24 +179,56 @@ def _model_ids(resp: httpx.Response) -> list[str]:
     ]
 
 
-async def _probe_chat(client: httpx.AsyncClient, base: str, model: str) -> None:
-    """Пробный запрос: сразу видно, принимает ли роутер наш LLM_MODEL."""
-    payload = {
+async def _probe_chat(
+    client: httpx.AsyncClient,
+    base: str,
+    model: str,
+    extra: dict[str, Any],
+    label: str,
+) -> None:
+    """Пробный запрос: видно, отключается ли «думание» и сколько это длится."""
+    payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "Напиши четверостишие про осень"},
+        ],
         "stream": False,
     }
+    payload.update(extra)
+    started = time.monotonic()
     try:
         probe = await client.post(base + "/chat/completions", json=payload)
     except httpx.HTTPError as exc:
-        log.warning("Тест модели %s: %s", model, exc.__class__.__name__)
+        log.warning("Проба «%s»: %s", label, exc.__class__.__name__)
         return
-    text = (probe.text or "")[:200].replace(chr(10), " ")
-    if probe.status_code == 200:
-        log.info("Тест модели %s: HTTP 200 — модель отвечает", model)
-    else:
-        log.warning("Тест модели %s: HTTP %s %s", model, probe.status_code, text)
+    elapsed = time.monotonic() - started
+    if probe.status_code != 200:
+        log.warning(
+            "Проба «%s»: HTTP %s за %.1f c %s",
+            label,
+            probe.status_code,
+            elapsed,
+            (probe.text or "")[:140],
+        )
+        return
+    try:
+        data = probe.json()
+    except ValueError:
+        log.warning("Проба «%s»: не-JSON ответ", label)
+        return
+    choices = data.get("choices") or []
+    first = choices[0] if choices else {}
+    message = first.get("message") or {}
+    content = message.get("content") or ""
+    thinking = message.get("reasoning_content") or ""
+    log.info(
+        "Проба «%s»: %.1f c, символов=%s, думал=%s, finish=%s",
+        label,
+        elapsed,
+        len(content),
+        bool(thinking),
+        first.get("finish_reason"),
+    )
 
 
 async def set_commands(bot: Bot) -> None:

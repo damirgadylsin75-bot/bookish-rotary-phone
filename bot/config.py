@@ -175,7 +175,8 @@ class Settings:
                 default="deepseek-chat",
             ),
             data_dir=data_dir,
-            history_messages=max(2, _env_int("HISTORY_MESSAGES", 16)),
+            # 0 — без истории: в контекст идёт только текущее сообщение.
+            history_messages=max(0, _env_int("HISTORY_MESSAGES", 16)),
             summary_keep=max(2, _env_int("SUMMARY_KEEP", 8)),
             summary_trigger=max(6, _env_int("SUMMARY_TRIGGER", 20)),
             # 0 — без ограничения длины ответа (провайдер сам решает).
