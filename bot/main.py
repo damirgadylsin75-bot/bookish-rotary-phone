@@ -115,9 +115,17 @@ async def log_ai_endpoint(settings: Settings) -> None:
     headers = {"Authorization": "Bearer " + key} if key else {}
     try:
         async with httpx.AsyncClient(
-            timeout=15.0, follow_redirects=True, headers=headers
+            timeout=30.0, follow_redirects=True, headers=headers
         ) as client:
-            resp = await client.get(base + "/models")
+            resp = None
+            for _try in range(2):
+                try:
+                    resp = await client.get(base + "/models")
+                    break
+                except httpx.HTTPError as exc:
+                    log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
+            if resp is None:
+                return
         log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
         if resp.status_code == 404:
             log.warning(
@@ -136,9 +144,9 @@ async def log_ai_endpoint(settings: Settings) -> None:
                 if isinstance(item, dict) and item.get("id")
             ]
             log.info(
-                "Моделей доступно: %s%s",
+                "Моделей доступно: %s: %s",
                 len(ids),
-                (" — например: " + ", ".join(ids[:6])) if ids else "",
+                ", ".join(ids)[:1200] or "(пусто)",
             )
             if ids and settings.ai_model not in ids:
                 log.warning(
@@ -151,17 +159,24 @@ async def log_ai_endpoint(settings: Settings) -> None:
                 resp.status_code,
             )
         if resp.status_code == 200:
-            payload = {
-                "model": settings.ai_model,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 1,
-                "stream": False,
-            }
-            probe = await client.post(base + "/chat/completions", json=payload)
-            text = (probe.text or "")[:200].replace("\n", " ")
-            log.info(
-                "Тест chat/completions: HTTP %s %s", probe.status_code, text
-            )
+            probes = [settings.ai_model]
+            probes += [m for m in ids if "free" in m.lower()][:2]
+            for model in dict.fromkeys(probes):
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 1,
+                    "stream": False,
+                }
+                try:
+                    probe = await client.post(
+                        base + "/chat/completions", json=payload
+                    )
+                except httpx.HTTPError as exc:
+                    log.warning("Тест модели %s: %s", model, exc.__class__.__name__)
+                    continue
+                text = (probe.text or "")[:160].replace("\n", " ")
+                log.info("Тест модели %s: HTTP %s %s", model, probe.status_code, text)
     except httpx.HTTPError as exc:
         log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
 
