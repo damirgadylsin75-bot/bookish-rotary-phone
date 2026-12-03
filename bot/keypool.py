@@ -9,10 +9,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
+
+log = logging.getLogger(__name__)
 
 
 class KeyPoolError(RuntimeError):
@@ -53,6 +56,7 @@ class KeyPool:
         self.requests = 0
         self.waited_total = 0.0
         self.max_queue = 0
+        self.bad_keys: list[str] = []
 
     # --- состояние --------------------------------------------------------
     @property
@@ -124,6 +128,21 @@ class KeyPool:
         except ValueError:
             pass
 
+    def mark_bad(self, key: str, reason: str = "") -> bool:
+        """Убирает ключ из пула навсегда (провайдер его не принимает)."""
+        if key not in self._keys:
+            return False
+        self._keys.remove(key)
+        self._busy.pop(key, None)
+        self.bad_keys.append(key)
+        log.warning(
+            "Ключ %s… выведен из пула%s. Осталось: %s",
+            key[-4:],
+            (": " + reason) if reason else "",
+            len(self._keys),
+        )
+        return True
+
     def release(self, lease: Lease, duration: float | None = None) -> None:
         """Возвращает ключ в пул и передаёт его первому в очереди."""
         if lease.key not in self._busy:
@@ -147,6 +166,7 @@ class KeyPool:
         return (
             "ключей "
             + str(self.size)
+            + (" (отбраковано " + str(len(self.bad_keys)) + ")" if self.bad_keys else "")
             + ": свободно "
             + str(self.free)
             + ", занято "

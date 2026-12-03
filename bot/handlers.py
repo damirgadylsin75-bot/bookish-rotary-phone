@@ -21,7 +21,7 @@ from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
 
 from . import __version__
 from .config import Settings
-from .deepseek import AIClient, AIError
+from .deepseek import AIAuthError, AIClient, AIError
 from .keypool import KeyPool, KeyPoolError
 from .memory import ChatMemory
 from .prompts import build_summary_prompt, build_system_prompt, memory_header
@@ -590,24 +590,55 @@ class BotApp:
                         + str(max(1, int(round(eta))))
                         + " с.",
                     )
-                lease = await self.keys.acquire()
-                if lease.waited > 2:
-                    log.info("Ключ выдан после ожидания %.0f c (chat %s)", lease.waited, chat_id)
-                try:
-                    if self.settings.ai_stream and hasattr(self.ai, "stream"):
-                        streamed = await self._stream_answer(
+                tries = 0
+                while True:
+                    tries += 1
+                    lease = await self.keys.acquire()
+                    if lease.waited > 2:
+                        log.info(
+                            "Ключ выдан после ожидания %.0f c (chat %s)",
+                            lease.waited,
+                            chat_id,
+                        )
+                    try:
+                        return await self._call_model(
                             bot, chat_id, user_id, context, reply_to, lease.key
                         )
-                        if streamed:
-                            return None
-                    return await self.ai.chat(
-                        context,
-                        temperature=self.settings.temperature,
-                        max_tokens=self.settings.max_output_tokens,
-                        api_key=lease.key,
-                    )
-                finally:
-                    self.keys.release(lease)
+                    except AIAuthError as exc:
+                        # Провайдер не принял ключ: убираем его и берём следующий.
+                        self.keys.mark_bad(lease.key, str(exc))
+                        if self.keys.size == 0:
+                            raise AIError(
+                                "все ключи отклонены провайдером"
+                            ) from None
+                        if tries >= 3:
+                            raise
+                        continue
+                    finally:
+                        self.keys.release(lease)
+
+    async def _call_model(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user_id: int,
+        context: list[dict[str, str]],
+        reply_to: Message | None,
+        api_key: str,
+    ) -> str | None:
+        """Один вызов модели конкретным ключом: стрим или обычный ответ."""
+        if self.settings.ai_stream and hasattr(self.ai, "stream"):
+            streamed = await self._stream_answer(
+                bot, chat_id, user_id, context, reply_to, api_key
+            )
+            if streamed:
+                return None
+        return await self.ai.chat(
+            context,
+            temperature=self.settings.temperature,
+            max_tokens=self.settings.max_output_tokens,
+            api_key=api_key,
+        )
 
     async def _stream_answer(
         self,

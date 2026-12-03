@@ -81,6 +81,10 @@ class AIError(RuntimeError):
     """Ошибка обращения к модели (сеть, авторизация, лимиты, пустой ответ)."""
 
 
+class AIAuthError(AIError):
+    """Ключ отклонён провайдером: его надо вывести из пула и взять другой."""
+
+
 class AIClient:
     """Тонкая обёртка над /chat/completions с повторами и общим пулом соединений."""
 
@@ -176,6 +180,10 @@ class AIClient:
                     # Адрес без /v1 не подошёл — пробуем второй вариант.
                     url_index += 1
                     continue
+                if response.status_code in (401, 403):
+                    raise AIAuthError(
+                        "ключ отклонён: " + self._format_error(response)
+                    )
                 if response.status_code >= 400:
                     last_error = self._format_error(response) + " (" + url + ")"
                     if (
@@ -251,6 +259,12 @@ class AIClient:
             async with self._client.stream(
                 "POST", url, json=payload, headers=headers
             ) as response:
+                if response.status_code in (401, 403):
+                    body = await response.aread()
+                    raise AIAuthError(
+                        "ключ отклонён: "
+                        + _error_from_body(response.status_code, body)
+                    )
                 if response.status_code >= 400:
                     body = await response.aread()
                     raise AIError(_error_from_body(response.status_code, body))

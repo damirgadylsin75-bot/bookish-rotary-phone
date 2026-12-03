@@ -117,3 +117,19 @@ def test_average_duration_updates() -> None:
         assert 10.0 < pool.avg_seconds < 30.0
 
     asyncio.run(scenario())
+
+def test_bad_key_is_removed_and_next_is_used() -> None:
+    async def scenario() -> None:
+        pool = KeyPool(["k1", "k2"])
+        lease = await pool.acquire()
+        assert pool.mark_bad(lease.key, "401") is True
+        pool.release(lease)  # ключ уже выведен, повторно в пул не вернётся
+        assert pool.size == 1
+        assert pool.bad_keys == ["k1"]
+        second = await pool.acquire()
+        assert second.key == "k2"
+        pool.release(second)
+        assert pool.free == 1
+        assert pool.mark_bad("нет такого") is False
+
+    asyncio.run(scenario())
