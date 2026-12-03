@@ -139,9 +139,11 @@ async def log_ai_endpoint(settings: Settings) -> None:
             # Пробы идут первыми: список моделей у роутера иногда отвечает долго,
             # и тогда мы хотя бы увидим, какой параметр отключает «думание».
             if os.getenv("AI_SELFTEST") == "1":
+                # Диагностика только по требованию: /models у роутера иногда
+                # висит до таймаута, а бот не должен ждать этого при старте.
                 for label, extra in _REASONING_VARIANTS:
                     await _probe_chat(client, base, settings.ai_model, extra, label)
-            await _check_models(client, base, settings.ai_model)
+                await _check_models(client, base, settings.ai_model)
     except httpx.HTTPError as exc:
         log.warning("Проверка модели: %s", exc.__class__.__name__)
 
