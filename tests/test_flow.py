@@ -272,3 +272,33 @@ def test_stream_break_falls_back_to_full_answer(tmp_path: Path) -> None:
             await memory.close()
 
     asyncio.run(scenario())
+
+def test_stream_is_disabled_after_two_breaks(tmp_path: Path) -> None:
+    """Два обрыва подряд — стрим выключается на время, ответы идут обычным путём."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "breaker.sqlite3")
+        await memory.open()
+        settings = replace(_settings(tmp_path), ai_stream=True)
+        ai = BrokenStreamAI()
+        app = BotApp(settings, ai=ai, memory=memory, keys=KeyPool(["k"]))  # type: ignore[arg-type]
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            for _ in range(3):
+                await app._process(
+                    chat_id=6,
+                    user_id=6,
+                    username="u",
+                    first_name="Имя",
+                    text="привет",
+                    reply_to=None,
+                )
+            assert ai.stream_calls == 2, "третий запрос не должен пробовать стрим"
+            assert ai.chat_calls == 3, "каждый раз ответ догоняется обычным запросом"
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

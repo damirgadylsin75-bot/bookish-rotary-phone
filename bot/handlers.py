@@ -104,6 +104,8 @@ class BotApp:
         self._summarizing: set[int] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._touched: dict[int, float] = {}
+        self._stream_breaks = 0
+        self._stream_off_until = 0.0
         self._started_at = time.time()
         self.router = self._build_router()
 
@@ -628,7 +630,12 @@ class BotApp:
     ) -> str | None:
         """Один вызов модели конкретным ключом: стрим, при сбое — обычный ответ."""
         draft: Any = None
-        if self.settings.ai_stream and hasattr(self.ai, "stream"):
+        streaming = (
+            self.settings.ai_stream
+            and hasattr(self.ai, "stream")
+            and time.monotonic() >= self._stream_off_until
+        )
+        if streaming:
             done, draft = await self._stream_answer(
                 bot, chat_id, user_id, context, reply_to, api_key
             )
@@ -697,12 +704,23 @@ class BotApp:
                             parse_mode=None,
                         )
         except AIError as exc:
-            log.warning("Стрим оборвался (%s); чиню обычным запросом", exc)
+            self._stream_breaks += 1
+            if self._stream_breaks >= 2:
+                # Два обрыва подряд: стрим у провайдера нестабилен.
+                self._stream_off_until = time.monotonic() + 600
+                log.warning(
+                    "Стрим отключён на 10 минут после %s обрывов (%s)",
+                    self._stream_breaks,
+                    exc,
+                )
+            else:
+                log.warning("Стрим оборвался (%s); чиню обычным запросом", exc)
             return False, placeholder
 
         full = "".join(pieces).strip()
         if not full:
             return False, placeholder
+        self._stream_breaks = 0  # поток снова живой
         reply = parse_reply(full)
         await self._remember_reply(chat_id, user_id, reply)
         if placeholder is None:
