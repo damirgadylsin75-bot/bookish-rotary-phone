@@ -1048,8 +1048,9 @@ class BotApp:
 
     # --- расшифровка тетрадей и эксклюзивный доступ -----------------------
     DECODE_PROMPT = (
-        "Перепиши весь рукописный текст с фотографии дословно, сохраняя структуру "
-        "абзацев, нумерацию и описки автора. Только текст, без пояснений и оценок."
+        "Перепиши весь рукописный текст с фотографии дословно: сохраняй структуру "
+        "абзацев, нумерацию, переносы и даже описки автора. Ничего не сокращай и не "
+        "пересказывай. Выведи только текст, без пояснений и оценок."
     )
 
     def _decode_messages(self, image: str) -> list[dict[str, Any]]:
@@ -1141,11 +1142,27 @@ class BotApp:
                 continue
             try:
                 log.info("Расшифровка через %s (модель %s)", label, client.model)
-                return await client.chat(
+                # max_tokens=0: лимит не ставим — иначе провайдер режет расшифровку.
+                text = await client.chat(
                     self._decode_messages(image),
-                    temperature=0.1,
+                    temperature=0.0,
+                    max_tokens=0,
                     api_key=lease.key,
                 )
+                if len(text.strip()) >= 150:
+                    return text
+                log.warning(
+                    "Расшифровка через %s слишком короткая (%s симв), пробую ещё раз",
+                    label,
+                    len(text.strip()),
+                )
+                second = await client.chat(
+                    self._decode_messages(image),
+                    temperature=0.3,
+                    max_tokens=0,
+                    api_key=lease.key,
+                )
+                return second if len(second) > len(text) else text
             except AIAuthError as exc:
                 pool.mark_bad(lease.key, str(exc))
                 log.warning("Расшифровка через %s: ключ отклонён (%s)", label, exc)
