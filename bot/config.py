@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,8 +39,12 @@ def _env_keys() -> tuple[str, ...]:
     raw = _env_first(
         "LLM_API_KEYS", "DEEPSEEK_API_KEYS", "AI_API_KEYS", "OPENAI_API_KEYS"
     )
-    for chunk in re.split(r"[,s]+", raw):
-        chunk = chunk.strip()
+    # Ключи приходят через запятую, пробел или JSON-массивом: чистим мусор,
+    # но сами ключи не режем — в них бывают буквы вроде «s».
+    cleaned = raw.replace(",", " ").replace("[", " ").replace("]", " ")
+    for quote in ("\"", "'"):
+        cleaned = cleaned.replace(quote, " ")
+    for chunk in cleaned.split():
         if chunk and chunk not in keys:
             keys.append(chunk)
     single = _env_first(
