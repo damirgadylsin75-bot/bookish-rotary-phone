@@ -57,6 +57,7 @@ class KeyPool:
         self.waited_total = 0.0
         self.max_queue = 0
         self.bad_keys: list[str] = []
+        self.reserved: list[str] = []
 
     # --- состояние --------------------------------------------------------
     @property
@@ -132,6 +133,22 @@ class KeyPool:
             self._waiters.remove(fut)
         except ValueError:
             pass
+
+    def peek(self) -> str:
+        """Первый ключ пула (для закрепления за аккаунтом)."""
+        if not self._keys:
+            raise KeyPoolError("не задано ни одного API-ключа")
+        return self._keys[0]
+
+    def reserve(self, key: str) -> bool:
+        """Выводит ключ из ротации: он закреплён за конкретным аккаунтом."""
+        if key not in self._keys:
+            return False
+        self._keys.remove(key)
+        self._busy.pop(key, None)
+        self.reserved.append(key)
+        log.info("Ключ %s… закреплён за аккаунтом и выведен из ротации", key[-4:])
+        return True
 
     def mark_bad(self, key: str, reason: str = "") -> bool:
         """Убирает ключ из пула навсегда (провайдер его не принимает)."""

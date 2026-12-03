@@ -98,13 +98,15 @@ class AIClient:
         model: str,
         timeout: float = 90.0,
         max_retries: int = 2,
+        use_env_extra: bool = True,
     ) -> None:
         self._model = model
         self._max_retries = max_retries
         self._timeout = timeout
         # Ключ по умолчанию; на каждый запрос можно передать свой (ротатор).
         self._api_key = api_key
-        self._extra = _load_extra_params()
+        # У второго провайдера (coarena) свои параметры: env не подмешиваем.
+        self._extra = _load_extra_params() if use_env_extra else {}
 
         base = base_url.rstrip("/")
         # Частая ошибка настройки: в базовый адрес вставляют полный эндпоинт.

@@ -19,7 +19,13 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    ReactionTypeEmoji,
+)
 
 from . import __version__
 from .config import Settings
@@ -113,11 +119,15 @@ class BotApp:
         ai: AIClient,
         memory: ChatMemory,
         keys: KeyPool,
+        ai_coa: AIClient | None = None,
+        coa_keys: KeyPool | None = None,
     ) -> None:
         self.settings = settings
         self.ai = ai
         self.memory = memory
         self.keys = keys
+        self.ai_coa = ai_coa
+        self.coa = coa_keys or KeyPool([])
         self.bot: Bot | None = None
         self.bot_id = 0
         self.bot_username = ""
@@ -162,6 +172,7 @@ class BotApp:
         router.message.register(self.on_stats, Command("stats"))
         router.message.register(self.on_ping, Command("ping"))
         router.message.register(self.on_deep, Command("deep", "think"))
+        router.message.register(self.on_decode, Command("decode", "de-enigma", "tetrad"))
         router.message.register(self.on_admin, Command("admin", "panel"))
         router.message.register(self.on_users, Command("users", "participants"))
         router.message.register(self.on_requests, Command("requests", "logs"))
@@ -186,6 +197,10 @@ class BotApp:
             "/memory — что я помню\n"
             "/reset — очистить память"
         )
+        if message.from_user and message.from_user.id == self.settings.exclusive_user_id:
+            greeting, markup = self._exclusive_greeting(name)
+            await message.answer(greeting, reply_markup=markup)
+            return
         await message.answer(text)
 
     def _memory_line(self) -> str:
@@ -221,6 +236,7 @@ class BotApp:
                 "/reset — очистить память",
                 "/ping — проверка связи",
             "/deep вопрос — подумать подольше (1–2 минуты)",
+            "/decode — расшифровать фото тетради (ответом на фото)",
                 "",
                 "Просто напиши вопрос — и поехали 🙂",
             ]
@@ -574,6 +590,9 @@ class BotApp:
         if call.from_user is None or call.from_user.is_bot:
             return
         # Навигационные кнопки — мгновенный текст, без запроса к модели.
+        if data.startswith("x:"):
+            await self._send_exclusive_key(bot, message, data[2:])
+            return
         if data.lower() in STATIC_CALLBACKS:
             await self._edit_message(bot, message, self._help_text(), None)
             return
@@ -1024,6 +1043,186 @@ class BotApp:
                     message_id=reply_to.message_id,
                     reaction=[ReactionTypeEmoji(emoji=reply.reaction)],
                 )
+
+
+
+    # --- расшифровка тетрадей и эксклюзивный доступ -----------------------
+    DECODE_PROMPT = (
+        "Перепиши весь рукописный текст с фотографии дословно, сохраняя структуру "
+        "абзацев, нумерацию и описки автора. Только текст, без пояснений и оценок."
+    )
+
+    def _decode_messages(self, image: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": self.DECODE_PROMPT},
+                    {"type": "image_url", "image_url": {"url": image}},
+                ],
+            }
+        ]
+
+    async def on_decode(self, message: Message, bot: Bot) -> None:
+        """Расшифровка фото тетради: /decode под фото или в ответ на фото."""
+        if message.from_user is None or message.from_user.is_bot:
+            return
+        if (
+            self.settings.allowed_user_ids
+            and message.from_user.id not in self.settings.allowed_user_ids
+        ):
+            await self._send(
+                bot,
+                message.chat.id,
+                "🔒 Бот работает в закрытом режиме. Попроси владельца добавить тебя в ALLOWED_USER_IDS.",
+            )
+            return
+
+        target = self._pick_media(message)
+        if target is None and message.reply_to_message is not None:
+            target = self._pick_media(message.reply_to_message)
+        if target is None:
+            await message.answer(
+                "Пришли фото тетради и подпиши его <code>/decode</code> "
+                "или ответь командой на уже отправленное фото."
+            )
+            return
+
+        try:
+            buffer = BytesIO()
+            await bot.download(target, destination=buffer)
+            raw = buffer.getvalue()
+        except (TelegramAPIError, OSError) as exc:
+            log.warning("Не удалось скачать фото для расшифровки: %s", exc)
+            await message.answer("Не смог скачать фото из Telegram. Попробуй ещё раз.")
+            return
+        if not raw:
+            await message.answer("Фото пришло пустым — отправь ещё раз.")
+            return
+
+        image = "data:" + _guess_mime(raw) + ";base64," + base64.b64encode(raw).decode()
+        if message.from_user is not None:
+            await self.memory.log_request(
+                message.from_user.id,
+                message.from_user.username,
+                message.chat.id,
+                "[расшифровка] фото",
+            )
+        self._spawn(self._decode_job(message, bot, image))
+
+    async def _decode_job(self, message: Message, bot: Bot, image: str) -> None:
+        status = await message.answer("🔍 Расшифровываю тетрадь…")
+        text = await self._decode_call(image)
+        with suppress(TelegramAPIError):
+            await bot.delete_message(message.chat.id, status.message_id)
+        if not text:
+            await message.answer(
+                "Не получилось расшифровать. Попробуй фото почётче, без бликов и с ровным светом."
+            )
+            return
+        parts = [text[i : i + 3500] for i in range(0, len(text), 3500)] or ["(пусто)"]
+        await message.answer("📄 <b>Расшифровка</b>", parse_mode=ParseMode.HTML)
+        for part in parts:
+            await message.answer(part, parse_mode=None)
+
+    async def _decode_call(self, image: str) -> str:
+        """Пробует coarena/Gemini, при сбое — deepseek. Пустая строка = не вышло."""
+        attempts: list[tuple[str, AIClient | None, KeyPool]] = []
+        if self.ai_coa is not None:
+            attempts.append(("coa/gemini", self.ai_coa, self.coa))
+        attempts.append(("sk/deepseek", self.ai, self.keys))
+
+        for label, client, pool in attempts:
+            if client is None or pool.size == 0:
+                continue
+            try:
+                lease = await pool.acquire()
+            except KeyPoolError:
+                continue
+            try:
+                log.info("Расшифровка через %s (модель %s)", label, client.model)
+                return await client.chat(
+                    self._decode_messages(image),
+                    temperature=0.1,
+                    api_key=lease.key,
+                )
+            except AIAuthError as exc:
+                pool.mark_bad(lease.key, str(exc))
+                log.warning("Расшифровка через %s: ключ отклонён (%s)", label, exc)
+            except AIError as exc:
+                log.warning("Расшифровка через %s не вышла: %s", label, exc)
+            finally:
+                pool.release(lease)
+        return ""
+
+    def _exclusive_greeting(self, name: str) -> tuple[str, Any]:
+        text = (
+            "Привет, <b>" + name + "</b>! У тебя личный доступ 🙂\n\n"
+            "<b>Что будем делать сегодня?</b>\n"
+            "Выбери вариант — выдам ключ под задачу."
+        )
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="1. Текстовые задачи, сайты, презентации",
+                        callback_data="x:sk",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="2. Расшифровка тетрадей", callback_data="x:coa"
+                    )
+                ],
+            ]
+        )
+        return text, markup
+
+    async def _send_exclusive_key(self, bot: Bot, message: Any, pool_name: str) -> None:
+        user = getattr(message, "from_user", None)
+        user_id = int(getattr(user, "id", 0) or 0)
+        exclusive = self.settings.exclusive_user_id
+        if not (user_id == exclusive or self._is_admin(user_id)):
+            with suppress(TelegramAPIError):
+                await bot.send_message(message.chat.id, "Эта панель только для владельца доступа.")
+            return
+
+        if pool_name == "coa":
+            pool = self.coa
+            label = "расшифровка тетрадей"
+            base = self.settings.coa_base_url
+            model = self.settings.coa_model
+        else:
+            pool = self.keys
+            label = "текстовые задачи"
+            base = self.settings.ai_base_url
+            model = self.settings.ai_model
+
+        key = await self.memory.pinned_key(user_id, pool_name)
+        if not key:
+            try:
+                key = pool.peek()
+            except KeyPoolError:
+                await bot.send_message(
+                    message.chat.id, "Свободных ключей этого типа сейчас нет."
+                )
+                return
+            pool.reserve(key)
+            await self.memory.pin_key(user_id, pool_name, key)
+            log.info(
+                "Ключ %s… закреплён за аккаунтом %s (пул %s)",
+                key[-4:],
+                user_id,
+                pool_name,
+            )
+
+        text = (
+            "🔑 <b>Твой ключ</b> — " + label + ", закреплён за этим аккаунтом:\n"
+            "<code>" + key + "</code>\n\n"
+            "Base URL: <code>" + base + "</code>\n"
+            "Модель: <code>" + model + "</code>"
+        )
+        await bot.send_message(message.chat.id, text, parse_mode=ParseMode.HTML)
 
     async def _send_reply(self, chat_id: int, reply: ParsedReply, reply_to: Message | None) -> None:
         bot = self.bot

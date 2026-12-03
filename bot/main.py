@@ -354,7 +354,25 @@ async def run() -> None:
     )
     keys = KeyPool(list(settings.ai_api_keys) or [settings.ai_api_key])
     log.info("Пул ключей модели: %s", keys.describe())
-    app = BotApp(settings, ai, memory, keys)
+
+    # Отдельный пул для расшифровки тетрадей: Gemini 3.8 на coarena.ai.
+    coa_keys = KeyPool(list(settings.coa_api_keys), avg_seconds=20.0)
+    ai_coa = AIClient(
+        api_key=settings.coa_api_keys[0] if settings.coa_api_keys else "",
+        base_url=settings.coa_base_url,
+        model=settings.coa_model,
+        timeout=settings.ai_timeout,
+        max_retries=1,
+        use_env_extra=False,
+    )
+    log.info(
+        "Пул расшифровки (coa): %s, модель %s на %s",
+        coa_keys.describe(),
+        settings.coa_model,
+        settings.coa_base_url,
+    )
+
+    app = BotApp(settings, ai, memory, keys, ai_coa=ai_coa, coa_keys=coa_keys)
     app.bind(bot)
 
     try:

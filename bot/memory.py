@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS requests (
     created_at REAL    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_requests_user ON requests(user_id, id);
+
+-- Ключи, навсегда закреплённые за конкретным аккаунтом.
+CREATE TABLE IF NOT EXISTS pinned (
+    user_id    INTEGER NOT NULL,
+    pool       TEXT    NOT NULL,
+    api_key    TEXT    NOT NULL,
+    created_at REAL    NOT NULL,
+    PRIMARY KEY (user_id, pool)
+);
 """
 
 
@@ -232,6 +241,25 @@ class ChatMemory:
             (keep,),
         )
         await self.db.commit()
+
+    # --- закреплённые ключи ----------------------------------------------
+    async def pinned_key(self, user_id: int, pool: str) -> str:
+        async with self.db.execute(
+            "SELECT api_key FROM pinned WHERE user_id = ? AND pool = ?",
+            (user_id, pool),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return (row["api_key"] if row else "") or ""
+
+    async def pin_key(self, user_id: int, pool: str, api_key: str) -> None:
+        async with self._write_lock:
+            await self.db.execute(
+                "INSERT INTO pinned(user_id, pool, api_key, created_at)"
+                " VALUES(?, ?, ?, ?)"
+                " ON CONFLICT(user_id, pool) DO UPDATE SET api_key = excluded.api_key",
+                (user_id, pool, api_key, time.time()),
+            )
+            await self.db.commit()
 
     # --- статистика -------------------------------------------------------
     async def stats(self) -> dict[str, int]:

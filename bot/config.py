@@ -33,11 +33,14 @@ def _env_first(*names: str, default: str = "") -> str:
     return default
 
 
-def _env_keys() -> tuple[str, ...]:
+def _env_keys(prefix: str = "LLM_API_KEYS", single: tuple[str, ...] = ()) -> tuple[str, ...]:
     """Все ключи API модели: сначала списком (LLM_API_KEYS), затем одиночный."""
     keys: list[str] = []
     raw = _env_first(
-        "LLM_API_KEYS", "DEEPSEEK_API_KEYS", "AI_API_KEYS", "OPENAI_API_KEYS"
+        prefix,
+        prefix.replace("_KEYS", "_KEY"),
+        "LLM_API_KEYS",
+        "DEEPSEEK_API_KEYS",
     )
     # Ключи приходят через запятую, пробел или JSON-массивом: чистим мусор,
     # но сами ключи не режем — в них бывают буквы вроде «s».
@@ -47,11 +50,9 @@ def _env_keys() -> tuple[str, ...]:
     for chunk in cleaned.split():
         if chunk and chunk not in keys:
             keys.append(chunk)
-    single = _env_first(
-        "DEEPSEEK_API_KEY", "LLM_API_KEY", "AI_API_KEY", "OPENAI_API_KEY"
-    )
-    if single and single not in keys:
-        keys.insert(0, single)
+    fallback = _env_first(*single) if single else ""
+    if fallback and fallback not in keys:
+        keys.insert(0, fallback)
     return tuple(keys)
 
 
@@ -108,6 +109,11 @@ class Settings:
     # Первый ключ (совместимость) и полный список для ротатора.
     ai_api_key: str
     ai_api_keys: tuple[str, ...]
+    # Эксклюзивный пул для расшифровки тетрадей (Gemini 3.8 на coarena.ai).
+    coa_api_keys: tuple[str, ...]
+    coa_base_url: str
+    coa_model: str
+    exclusive_user_id: int
     ai_base_url: str
     ai_model: str
     data_dir: Path
@@ -195,8 +201,13 @@ class Settings:
         return cls(
             bot_token=_env_first("BOT_TOKEN", "TELEGRAM_BOT_TOKEN"),
             bot_name=_env("BOT_NAME", "Ассистент"),
-            ai_api_key=(_env_keys() or ("",))[0],
-            ai_api_keys=_env_keys(),
+            ai_api_key=(
+                _env_keys("LLM_API_KEYS", ("DEEPSEEK_API_KEY", "LLM_API_KEY"))
+                or ("",)
+            )[0],
+            ai_api_keys=_env_keys(
+                "LLM_API_KEYS", ("DEEPSEEK_API_KEY", "LLM_API_KEY")
+            ),
             ai_base_url=_env_first(
                 "DEEPSEEK_BASE_URL",
                 "LLM_BASE_URL",
@@ -237,6 +248,12 @@ class Settings:
             # Стрим у роутера нестабилен и не быстрее: по умолчанию выключен.
             ai_stream=_env_bool("AI_STREAM", False),
             ai_typing=_env_bool("AI_TYPING", True),
+            coa_api_keys=_env_keys("COA_API_KEYS"),
+            coa_base_url=_env(
+                "COA_BASE_URL", "https://coarena.ai/api/v1"
+            ).rstrip("/"),
+            coa_model=_env("COA_MODEL", "gemini-3-8-flash"),
+            exclusive_user_id=_env_int("EXCLUSIVE_USER_ID", 5284716772),
         )
 
     def validate(self) -> list[str]:
