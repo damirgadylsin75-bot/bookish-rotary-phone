@@ -94,7 +94,14 @@ def test_polling_and_webhook_signatures() -> None:
 
 
 def test_dispatcher_accepts_router() -> None:
-    app = BotApp(_settings(), ai=None, memory=None)  # type: ignore[arg-type]
+    from bot.keypool import KeyPool
+
+    app = BotApp(
+        _settings(),
+        ai=None,  # type: ignore[arg-type]
+        memory=None,  # type: ignore[arg-type]
+        keys=KeyPool(["k1"]),
+    )
     dispatcher = Dispatcher()
     dispatcher.include_router(app.router)
     update_types = dispatcher.resolve_used_update_types()

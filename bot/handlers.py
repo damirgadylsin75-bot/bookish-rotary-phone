@@ -17,17 +17,12 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    ReactionTypeEmoji,
-)
+from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
 
 from . import __version__
 from .config import Settings
 from .deepseek import AIClient, AIError
+from .keypool import KeyPool, KeyPoolError
 from .memory import ChatMemory
 from .prompts import build_summary_prompt, build_system_prompt, memory_header
 from .ratelimit import RateLimiter
@@ -35,10 +30,7 @@ from .telegram_ui import (
     ParsedReply,
     html_to_plain,
     parse_reply,
-    reply_remove_markup,
     split_html,
-    to_inline_markup,
-    to_reply_keyboard,
 )
 
 log = logging.getLogger(__name__)
@@ -92,10 +84,17 @@ def human_uptime(seconds: float) -> str:
 class BotApp:
     """Собирает зависимости и регистрирует обработчики."""
 
-    def __init__(self, settings: Settings, ai: AIClient, memory: ChatMemory) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        ai: AIClient,
+        memory: ChatMemory,
+        keys: KeyPool,
+    ) -> None:
         self.settings = settings
         self.ai = ai
         self.memory = memory
+        self.keys = keys
         self.bot: Bot | None = None
         self.bot_id = 0
         self.bot_username = ""
@@ -148,16 +147,7 @@ class BotApp:
             "/memory — что я помню\n"
             "/reset — очистить память"
         )
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="Что ты умеешь?", callback_data="расскажи, что ты умеешь"),
-                    InlineKeyboardButton(text="Пример кода", callback_data="пример кода на Python"),
-                ],
-                [InlineKeyboardButton(text="Очистить память", callback_data="sys:reset")],
-            ]
-        )
-        await message.answer(text, reply_markup=markup)
+        await message.answer(text)
 
     def _memory_line(self) -> str:
         """Честная строка про память: зависит от HISTORY_MESSAGES."""
@@ -175,7 +165,7 @@ class BotApp:
             "• отвечаю на вопросы и объясняю сложное простыми словами",
             "• пишу и разбираю код — от скрипта до архитектуры",
             "• сочиняю тексты, письма, посты и идеи",
-            "• делаю кнопки и клавиатуры прямо в чате",
+            "• оформляю ответы: жирный, код, цитаты, спойлеры, ссылки",
         ]
         if self.settings.history_messages > 0:
             lines.append("• помню контекст беседы и детали о тебе")
@@ -197,30 +187,10 @@ class BotApp:
         return "\n".join(lines)
 
     async def on_help(self, message: Message) -> None:
-        text = self._help_text()
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="Показать кнопки", callback_data="покажи пример с кнопками"),
-                    InlineKeyboardButton(text="Что ты помнишь?", callback_data="что ты обо мне помнишь"),
-                ]
-            ]
-        )
-        await message.answer(text, reply_markup=markup)
+        await message.answer(self._help_text())
 
     async def on_reset(self, message: Message) -> None:
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="Да, очистить", callback_data="sys:reset"),
-                    InlineKeyboardButton(text="Отмена", callback_data="sys:noop"),
-                ]
-            ]
-        )
-        await message.answer(
-            "🧹 Очистить память этого чата? История и резюме будут удалены.",
-            reply_markup=markup,
-        )
+        await message.answer("🧹 Очистить память этого чата? Напиши /reset ещё раз или /memory.")
 
     async def on_memory(self, message: Message) -> None:
         overview = await self.memory.chat_overview(message.chat.id)
@@ -370,11 +340,40 @@ class BotApp:
         try:
             async with typing_indicator(bot, chat_id):
                 async with self._semaphore:
-                    raw = await self.ai.chat(
-                        context,
-                        temperature=self.settings.temperature,
-                        max_tokens=self.settings.max_output_tokens,
-                    )
+                    # Ключ арендуется на один запрос: занятые ключи не делятся
+                    # между пользователями, остальные ждут в очереди.
+                    if self.keys.free == 0:
+                        position = self.keys.position()
+                        eta = self.keys.eta_seconds(position)
+                        await self._send(
+                            bot,
+                            chat_id,
+                            "⏳ Все ключи заняты — ты "
+                            + str(position)
+                            + "-й в очереди, ожидание ≈ "
+                            + str(max(1, int(round(eta))))
+                            + " с.",
+                        )
+                    lease = await self.keys.acquire()
+                    if lease.waited > 2:
+                        log.info(
+                            "Ключ выдан после ожидания %.0f c (chat %s)",
+                            lease.waited,
+                            chat_id,
+                        )
+                    try:
+                        raw = await self.ai.chat(
+                            context,
+                            temperature=self.settings.temperature,
+                            max_tokens=self.settings.max_output_tokens,
+                            api_key=lease.key,
+                        )
+                    finally:
+                        self.keys.release(lease)
+        except KeyPoolError as exc:
+            log.error("Пул ключей пуст: %s", exc)
+            await self._send(bot, chat_id, "😔 Ключи API не настроены: LLM_API_KEYS пуст.")
+            return
         except AIError as exc:
             log.warning("Ошибка модели (chat %s): %s", chat_id, exc)
             await self._send(
@@ -411,18 +410,9 @@ class BotApp:
             return
         chunks = split_html(reply.text) or ["Готово."]
 
-        if reply.remove_reply:
-            markup: Any = reply_remove_markup()
-        elif reply.reply_rows:
-            markup = to_reply_keyboard(reply.reply_rows)
-        elif reply.inline_rows:
-            markup = to_inline_markup(reply.inline_rows)
-        else:
-            markup = None
-
+        # Кнопки отключены: к сообщениям ничего не прикрепляем.
         for index, chunk in enumerate(chunks):
-            is_last = index == len(chunks) - 1
-            reply_markup = markup if is_last else None
+            reply_markup = None
             try:
                 if index == 0 and reply_to is not None:
                     await reply_to.answer(chunk, reply_markup=reply_markup)

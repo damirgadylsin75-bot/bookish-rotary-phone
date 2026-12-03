@@ -51,8 +51,8 @@ class AIClient:
     def __init__(
         self,
         *,
-        api_key: str,
-        base_url: str,
+        api_key: str = "",
+        base_url: str = "",
         model: str,
         timeout: float = 90.0,
         max_retries: int = 2,
@@ -60,6 +60,8 @@ class AIClient:
         self._model = model
         self._max_retries = max_retries
         self._timeout = timeout
+        # Ключ по умолчанию; на каждый запрос можно передать свой (ротатор).
+        self._api_key = api_key
         self._extra = _load_extra_params()
 
         base = base_url.rstrip("/")
@@ -79,7 +81,6 @@ class AIClient:
             timeout=httpx.Timeout(timeout, connect=15.0, read=timeout),
             limits=httpx.Limits(max_connections=30, max_keepalive_connections=10),
             headers={
-                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "User-Agent": "pops-bot/1.0",
             },
@@ -96,6 +97,7 @@ class AIClient:
         model: str | None = None,
         temperature: float = 0.7,
         max_tokens: int = 1200,
+        api_key: str | None = None,
     ) -> str:
         """Возвращает текст ответа модели. Бросает AIError при неудаче."""
         payload: dict[str, Any] = {
@@ -109,6 +111,12 @@ class AIClient:
             payload["max_tokens"] = max_tokens
         # Дополнительные поля запроса (например отключение «думания») — из env.
         payload.update(self._extra)
+        # Ключ приходит из пула: на каждый запрос свой, чтобы один ключ
+        # не обслуживал двух пользователей одновременно.
+        request_key = api_key or self._api_key
+        headers = (
+            {"Authorization": "Bearer " + request_key} if request_key else {}
+        )
 
         last_error = "неизвестная ошибка"
         attempt = 0
@@ -117,7 +125,7 @@ class AIClient:
         while attempt <= self._max_retries:
             url = self._urls[url_index]
             try:
-                response = await self._client.post(url, json=payload)
+                response = await self._client.post(url, json=payload, headers=headers)
             except httpx.TimeoutException:
                 # Повтор только удвоит ожидание: сообщаем сразу и понятно.
                 raise AIError(

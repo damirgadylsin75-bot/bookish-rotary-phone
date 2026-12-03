@@ -7,10 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from aiogram.types import InlineKeyboardMarkup
-
 from bot.config import Settings
 from bot.handlers import BotApp
+from bot.keypool import KeyPool
 from bot.memory import ChatMemory
 
 TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
@@ -61,7 +60,12 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 async def _make_app(tmp_path: Path, answer: str) -> tuple[BotApp, FakeBot, FakeAI, ChatMemory]:
-    app = BotApp(_settings(tmp_path), ai=FakeAI(answer), memory=ChatMemory(tmp_path / "flow.sqlite3"))
+    app = BotApp(
+        _settings(tmp_path),
+        ai=FakeAI(answer),
+        memory=ChatMemory(tmp_path / "flow.sqlite3"),
+        keys=KeyPool(["test-key"]),
+    )
     await app.memory.open()
     bot = FakeBot()
     app.bind(bot)  # type: ignore[arg-type]
@@ -69,7 +73,7 @@ async def _make_app(tmp_path: Path, answer: str) -> tuple[BotApp, FakeBot, FakeA
     return app, bot, app.ai, app.memory  # type: ignore[return-value]
 
 
-def test_process_sends_answer_with_buttons_and_stores_memory(tmp_path: Path) -> None:
+def test_process_sends_plain_answer_and_stores_memory(tmp_path: Path) -> None:
     answer = (
         "Привет!\n"
         + FENCE
@@ -91,8 +95,7 @@ def test_process_sends_answer_with_buttons_and_stores_memory(tmp_path: Path) -> 
             assert bot.sent, "бот должен отправить ответ"
             text, markup = bot.sent[-1]
             assert "<b>Чем помочь?</b>" in text
-            assert isinstance(markup, InlineKeyboardMarkup)
-            assert markup.inline_keyboard[0][0].callback_data == "код"
+            assert markup is None, "кнопки под сообщениями отключены"
             assert bot.actions, "должен быть показан статус «печатает»"
 
             history = await memory.recent(1, 10)
@@ -101,7 +104,8 @@ def test_process_sends_answer_with_buttons_and_stores_memory(tmp_path: Path) -> 
 
             sent_messages = ai.calls[0]
             assert sent_messages[0]["role"] == "system"
-            assert "Кнопки и интерактив" in sent_messages[0]["content"]
+            assert "HTML" in sent_messages[0]["content"]
+            assert "Кнопки" not in sent_messages[0]["content"]
             assert sent_messages[-1] == {"role": "user", "content": "привет"}
         finally:
             await app.aclose()
@@ -135,6 +139,7 @@ def test_allowed_users_restriction(tmp_path: Path) -> None:
             replace(_settings(tmp_path), allowed_user_ids=frozenset({999})),
             ai=FakeAI("не должно дойти"),
             memory=ChatMemory(tmp_path / "flow2.sqlite3"),
+            keys=KeyPool(["test-key"]),
         )
         await app.memory.open()
         bot = FakeBot()
@@ -149,5 +154,39 @@ def test_allowed_users_restriction(tmp_path: Path) -> None:
         finally:
             await app.aclose()
             await app.memory.close()
+
+    asyncio.run(scenario())
+
+def test_queue_notice_when_all_keys_busy(tmp_path: Path) -> None:
+    """Пока ключ занят, пользователь видит очередь и оценку ожидания."""
+
+    async def scenario() -> None:
+        app, bot, _ai, memory = await _make_app(tmp_path, "готовый ответ")
+        try:
+            lease = await app.keys.acquire()  # единственный ключ занят
+            task = asyncio.create_task(
+                app._process(
+                    chat_id=7,
+                    user_id=7,
+                    username=None,
+                    first_name=None,
+                    text="привет",
+                    reply_to=None,
+                )
+            )
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if bot.sent:
+                    break
+            assert bot.sent, "должно прийти сообщение об очереди"
+            assert "очереди" in bot.sent[0][0]
+            assert not task.done(), "ответ ждёт освобождения ключа"
+
+            app.keys.release(lease)
+            await asyncio.wait_for(task, timeout=3)
+            assert any("готовый ответ" in text for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
 
     asyncio.run(scenario())

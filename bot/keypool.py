@@ -1,0 +1,159 @@
+"""Пул API-ключей: один ключ обслуживает ровно один запрос за раз.
+
+Задача: ключей несколько, а пользователей в Telegram больше. Поэтому ключ
+выдаётся «в аренду» на один запрос, а остальные запросы ждут в очереди FIFO.
+Так один и тот же ключ никогда не используется двумя людьми одновременно,
+а свободный ключ достаётся тому, кто ждёт дольше всех.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+
+class KeyPoolError(RuntimeError):
+    """Пул не может выдать ключ (например, ни одного ключа не задано)."""
+
+
+@dataclass(slots=True)
+class Lease:
+    """Аренда ключа на один запрос."""
+
+    key: str
+    issued_at: float
+    waited: float = 0.0
+    meta: dict[str, object] = field(default_factory=dict)
+
+    @property
+    def duration(self) -> float:
+        return time.monotonic() - self.issued_at
+
+
+class KeyPool:
+    """Ключи по одному на запрос; освободившийся уходит первому в очереди."""
+
+    def __init__(
+        self,
+        keys: list[str] | tuple[str, ...],
+        avg_seconds: float = 15.0,
+    ) -> None:
+        unique: list[str] = []
+        for raw in keys:
+            key = (raw or "").strip()
+            if key and key not in unique:
+                unique.append(key)
+        self._keys = unique
+        self._busy: dict[str, float] = {}
+        self._waiters: deque[asyncio.Future[str]] = deque()
+        self._avg = max(1.0, float(avg_seconds))
+        self.requests = 0
+        self.waited_total = 0.0
+        self.max_queue = 0
+
+    # --- состояние --------------------------------------------------------
+    @property
+    def size(self) -> int:
+        return len(self._keys)
+
+    @property
+    def busy(self) -> int:
+        return len(self._busy)
+
+    @property
+    def free(self) -> int:
+        return max(0, len(self._keys) - len(self._busy))
+
+    @property
+    def queued(self) -> int:
+        """Сколько запросов реально ждут ключ прямо сейчас."""
+        return sum(1 for fut in self._waiters if not fut.done())
+
+    @property
+    def avg_seconds(self) -> float:
+        return self._avg
+
+    def position(self) -> int:
+        """Место следующего запроса в очереди (1 — сразу получит ключ)."""
+        return self.queued + 1
+
+    def eta_seconds(self, position: int = 1) -> float:
+        """Примерное ожидание для позиции в очереди: волны по числу ключей."""
+        if not self._keys:
+            return 0.0
+        waves = max(1, math.ceil(max(1, position) / len(self._keys)))
+        return waves * self._avg
+
+    def _free_key(self) -> str | None:
+        for key in self._keys:
+            if key not in self._busy:
+                return key
+        return None
+
+    # --- аренда -----------------------------------------------------------
+    async def acquire(self) -> Lease:
+        """Берёт свободный ключ или ждёт, пока один освободится."""
+        if not self._keys:
+            raise KeyPoolError("не задано ни одного API-ключа")
+        key = self._free_key()
+        if key is not None and not self.queued:
+            self._busy[key] = time.monotonic()
+            self.requests += 1
+            return Lease(key=key, issued_at=time.monotonic())
+
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        self._waiters.append(fut)
+        self.max_queue = max(self.max_queue, self.queued)
+        try:
+            key = await fut
+        except asyncio.CancelledError:
+            self._forget(fut)
+            raise
+        waited = time.monotonic() - started
+        self.waited_total += waited
+        return Lease(key=key, issued_at=time.monotonic(), waited=waited)
+
+    def _forget(self, fut: asyncio.Future[str]) -> None:
+        try:
+            self._waiters.remove(fut)
+        except ValueError:
+            pass
+
+    def release(self, lease: Lease, duration: float | None = None) -> None:
+        """Возвращает ключ в пул и передаёт его первому в очереди."""
+        if lease.key not in self._busy:
+            return
+        spent = lease.duration if duration is None else duration
+        del self._busy[lease.key]
+        if spent > 0:
+            # Экспоненциальное сглаживание: свежие запросы весят больше.
+            self._avg = 0.7 * self._avg + 0.3 * spent
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if fut.done():
+                continue
+            self._busy[lease.key] = time.monotonic()
+            self.requests += 1
+            fut.set_result(lease.key)
+            return
+
+    def describe(self) -> str:
+        """Короткая сводка для логов и /stats."""
+        return (
+            "ключей "
+            + str(self.size)
+            + ": свободно "
+            + str(self.free)
+            + ", занято "
+            + str(self.busy)
+            + ", в очереди "
+            + str(self.queued)
+            + ", средний ответ "
+            + str(int(self._avg))
+            + " с"
+        )

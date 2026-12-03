@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +32,24 @@ def _env_first(*names: str, default: str = "") -> str:
         if value:
             return value
     return default
+
+
+def _env_keys() -> tuple[str, ...]:
+    """Все ключи API модели: сначала списком (LLM_API_KEYS), затем одиночный."""
+    keys: list[str] = []
+    raw = _env_first(
+        "LLM_API_KEYS", "DEEPSEEK_API_KEYS", "AI_API_KEYS", "OPENAI_API_KEYS"
+    )
+    for chunk in re.split(r"[,s]+", raw):
+        chunk = chunk.strip()
+        if chunk and chunk not in keys:
+            keys.append(chunk)
+    single = _env_first(
+        "DEEPSEEK_API_KEY", "LLM_API_KEY", "AI_API_KEY", "OPENAI_API_KEY"
+    )
+    if single and single not in keys:
+        keys.insert(0, single)
+    return tuple(keys)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -76,7 +95,9 @@ class Settings:
 
     bot_token: str
     bot_name: str
+    # Первый ключ (совместимость) и полный список для ротатора.
     ai_api_key: str
+    ai_api_keys: tuple[str, ...]
     ai_base_url: str
     ai_model: str
     data_dir: Path
@@ -160,9 +181,8 @@ class Settings:
         return cls(
             bot_token=_env_first("BOT_TOKEN", "TELEGRAM_BOT_TOKEN"),
             bot_name=_env("BOT_NAME", "Ассистент"),
-            ai_api_key=_env_first(
-                "DEEPSEEK_API_KEY", "LLM_API_KEY", "AI_API_KEY", "OPENAI_API_KEY"
-            ),
+            ai_api_key=(_env_keys() or ("",))[0],
+            ai_api_keys=_env_keys(),
             ai_base_url=_env_first(
                 "DEEPSEEK_BASE_URL",
                 "LLM_BASE_URL",
@@ -211,9 +231,10 @@ class Settings:
             )
         elif ":" not in self.bot_token or len(self.bot_token) < 20:
             problems.append("BOT_TOKEN выглядит неверно: ожидается формат 123456:AA...")
-        if not self.ai_api_key:
+        if not self.ai_api_keys:
             problems.append(
-                "Ключ API модели не задан: DEEPSEEK_API_KEY или LLM_API_KEY."
+                "Ключ API модели не задан: LLM_API_KEY или LLM_API_KEYS "
+                "(несколько ключей через запятую)."
             )
         if not self.ai_base_url.startswith(("http://", "https://")):
             problems.append("DEEPSEEK_BASE_URL/LLM_BASE_URL должен начинаться с http:// или https://")

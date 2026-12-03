@@ -30,6 +30,7 @@ from . import __version__
 from .config import Settings
 from .deepseek import AIClient
 from .handlers import BotApp
+from .keypool import KeyPool
 from .memory import ChatMemory
 from .netcheck import log_telegram_network, proxy_display
 from .webserver import run_health_server
@@ -152,10 +153,18 @@ async def log_ai_endpoint(settings: Settings) -> None:
                 log.warning("Ключ модели не принят (HTTP %s).", resp.status_code)
             if ids and key and os.getenv("AI_SELFTEST") == "1":
                 variants = [
-                    ("как есть", {}),
-                    ("reasoning off", {"reasoning": {"enabled": False}}),
                     ("thinking off", {"thinking": {"type": "disabled"}}),
-                    ("enable_thinking off", {"enable_thinking": False}),
+                    (
+                        "thinking off + effort low",
+                        {
+                            "thinking": {"type": "disabled"},
+                            "reasoning_effort": "low",
+                        },
+                    ),
+                    ("reasoning_effort=low", {"reasoning_effort": "low"}),
+                    ("reasoning_effort=minimal", {"reasoning_effort": "minimal"}),
+                    ("reasoning_effort=none", {"reasoning_effort": "none"}),
+                    ("reasoning_effort=off", {"reasoning_effort": "off"}),
                 ]
                 for label, extra in variants:
                     await _probe_chat(
@@ -339,7 +348,9 @@ async def run() -> None:
         timeout=settings.ai_timeout,
         max_retries=settings.ai_max_retries,
     )
-    app = BotApp(settings, ai, memory)
+    keys = KeyPool(list(settings.ai_api_keys) or [settings.ai_api_key])
+    log.info("Пул ключей модели: %s", keys.describe())
+    app = BotApp(settings, ai, memory, keys)
     app.bind(bot)
 
     try:
