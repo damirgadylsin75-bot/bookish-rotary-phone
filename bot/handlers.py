@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html as html_lib
 import logging
 import time
 from contextlib import asynccontextmanager, suppress
+from io import BytesIO
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -42,6 +44,20 @@ SUMMARY_DIALOG_CHARS = 12000
 
 # Кнопки с готовым ответом: отвечаем сразу, не тратя запрос к модели.
 STATIC_CALLBACKS = {"расскажи, что ты умеешь", "что ты умеешь"}
+
+
+def _guess_mime(raw: bytes) -> str:
+    """Определяет тип картинки по первым байтам (Telegram присылает JPEG/PNG)."""
+    if raw.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG"):
+        return "image/png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith(b"GIF8"):
+        return "image/gif"
+    return "image/jpeg"
+
 
 
 def _is_retryable(exc: AIError) -> bool:
@@ -151,6 +167,7 @@ class BotApp:
         router.message.register(self.on_requests, Command("requests", "logs"))
         router.message.register(self.on_find, Command("find", "search"))
         router.message.register(self.on_broadcast, Command("broadcast", "say"))
+        router.message.register(self.on_photo, F.photo | F.document)
         router.message.register(self.on_text, F.text)
         router.message.register(self.on_unsupported)
         router.callback_query.register(self.on_callback)
@@ -187,6 +204,7 @@ class BotApp:
             "• отвечаю на вопросы и объясняю сложное простыми словами",
             "• пишу и разбираю код — от скрипта до архитектуры",
             "• сочиняю тексты, письма, посты и идеи",
+            "• понимаю фотографии: пришли картинку и подпись к ней",
             "• оформляю ответы: жирный, код, цитаты, спойлеры, ссылки",
         ]
         if self.settings.history_messages > 0:
@@ -473,12 +491,75 @@ class BotApp:
             )
         )
 
+
+    async def on_photo(self, message: Message, bot: Bot) -> None:
+        """Фото или картинка-файл: отправляем модель картинку вместе с подписью."""
+        if message.from_user is None or message.from_user.is_bot:
+            return
+        if not self._is_addressed(message):
+            return
+        if self.settings.allowed_user_ids and (
+            message.from_user.id not in self.settings.allowed_user_ids
+        ):
+            await self._send(
+                bot,
+                message.chat.id,
+                "🔒 Бот работает в закрытом режиме. Попроси владельца добавить тебя в ALLOWED_USER_IDS.",
+            )
+            return
+
+        target = self._pick_media(message)
+        if target is None:
+            await message.answer(
+                "Файл слишком большой для обработки. Пришли картинку до 8 МБ 🙂"
+            )
+            return
+
+        try:
+            buffer = BytesIO()
+            await bot.download(target, destination=buffer)
+            raw = buffer.getvalue()
+        except (TelegramAPIError, OSError) as exc:
+            log.warning("Не удалось скачать картинку: %s", exc)
+            await message.answer("Не смог скачать картинку из Telegram. Попробуй ещё раз.")
+            return
+        if not raw:
+            await message.answer("Файл пришёл пустым — попробуй отправить ещё раз.")
+            return
+
+        caption = (message.caption or "").strip()
+        text = caption or "Опиши, что на изображении. Если есть текст — перепиши его."
+        image = "data:" + _guess_mime(raw) + ";base64," + base64.b64encode(raw).decode()
+        await self._process(
+            chat_id=message.chat.id,
+            user_id=message.from_user.id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name,
+            text=text,
+            reply_to=message,
+            image=image,
+        )
+
+    def _pick_media(self, message: Message) -> Any:
+        """Выбирает картинку: фото покрупнее (но не гигантское) или image-файл."""
+        limit = 8 * 1024 * 1024
+        photos = [p for p in (message.photo or []) if (p.file_size or 0) <= limit]
+        if photos:
+            return photos[-1]
+        document = message.document
+        if document is not None and (document.mime_type or "").startswith("image/"):
+            if (document.file_size or 0) <= limit:
+                return document
+        return None
+
     async def on_unsupported(self, message: Message) -> None:
         if message.from_user is None or message.from_user.is_bot:
             return
         if not self._is_addressed(message):
             return
-        await message.answer("Пока я понимаю только текст 🙂 Напиши сообщение словами.")
+        await message.answer(
+            "Понимаю текст и фотографии 🙂 Пришли картинку или напиши словами."
+        )
 
     async def on_callback(self, call: CallbackQuery, bot: Bot) -> None:
         with suppress(TelegramAPIError):
@@ -534,6 +615,7 @@ class BotApp:
         text: str,
         reply_to: Message | None,
         deep: bool = False,
+        image: str = "",
     ) -> None:
         bot = self.bot
         if bot is None:
@@ -553,8 +635,10 @@ class BotApp:
             return
 
         await self._remember_user(user_id, username, first_name)
-        await self.memory.log_request(user_id, username, chat_id, text)
-        context = await self._context_for(chat_id, user_id, text)
+        await self.memory.log_request(
+            user_id, username, chat_id, ("[фото] " + text) if image else text
+        )
+        context = await self._context_for(chat_id, user_id, text, image)
 
         try:
             raw = await self._ask_model(bot, chat_id, user_id, context, reply_to, deep)
@@ -596,16 +680,38 @@ class BotApp:
         await self.memory.touch_user(user_id, username, first_name)
 
     async def _context_for(
-        self, chat_id: int, user_id: int, text: str
-    ) -> list[dict[str, str]]:
+        self, chat_id: int, user_id: int, text: str, image: str = ""
+    ) -> list[dict[str, Any]]:
         """Контекст запроса: без памяти — только промпт и текущее сообщение."""
         if self.settings.history_messages <= 0:
-            return [
+            messages: list[dict[str, Any]] = [
                 {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": text},
             ]
+            if image:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": text},
+                            {"type": "image_url", "image_url": {"url": image}},
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": "user", "content": text})
+            return messages
         await self.memory.add_message(chat_id, user_id, "user", text)
-        return await self._build_context(chat_id)
+        messages = await self._build_context(chat_id)
+        if image and messages and messages[-1].get("role") == "user":
+            # Картинка приклеивается к последнему сообщению пользователя.
+            messages[-1] = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": image}},
+                ],
+            }
+        return messages
 
     async def _ask_model(
         self,

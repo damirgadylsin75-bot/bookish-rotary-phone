@@ -205,7 +205,7 @@ class FakeMessage:
             {"id": user_id, "username": "u", "first_name": "Имя", "is_bot": False},
         )()
         self.text = text
-        self.chat = type("Chat", (), {"id": user_id})()
+        self.chat = type("Chat", (), {"id": user_id, "type": "private"})()
         self.replies: list[str] = []
 
     async def answer(self, text: str, **kwargs: Any) -> bool:
@@ -439,6 +439,65 @@ def test_deep_command_asks_model_to_think(tmp_path: Path) -> None:
             hint = FakeMessage(42, "/deep")
             await app.on_deep(hint)  # type: ignore[arg-type]
             assert "Глубокий режим" in hint.replies[-1]
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+class PhotoBot(StreamingBot):
+    """Заглушка бота, умеющая отдавать «скачанный» файл."""
+
+    def __init__(self, payload: bytes) -> None:
+        super().__init__()
+        self.payload = payload
+
+    async def download(self, file_id: Any, destination: Any = None) -> Any:
+        destination.write(self.payload)
+        return destination
+
+
+class ImageAI:
+    def __init__(self) -> None:
+        self.messages: list[list[dict[str, Any]]] = []
+
+    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        self.messages.append(messages)
+        return "на картинке написано HELLO 42"
+
+
+def test_photo_goes_to_model_as_image(tmp_path: Path) -> None:
+    """Фото уходит в модель как image_url вместе с подписью."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "photo.sqlite3")
+        await memory.open()
+        settings = replace(_settings(tmp_path), ai_stream=False)
+        ai = ImageAI()
+        app = BotApp(settings, ai=ai, memory=memory, keys=KeyPool(["k"]))  # type: ignore[arg-type]
+        jpeg = b"\xff\xd8\xff\xe0" + b"0" * 64
+        bot = PhotoBot(jpeg)
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+
+        message = FakeMessage(77, "")
+        message.caption = "что тут написано?"
+        message.photo = [type("Photo", (), {"file_id": "f1", "file_size": 1024})()]
+        message.document = None
+        try:
+            await app.on_photo(message, bot)  # type: ignore[arg-type]
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if ai.messages:
+                    break
+            assert ai.messages, "модель должна получить запрос"
+            content = ai.messages[0][-1]["content"]
+            assert isinstance(content, list), content
+            kinds = [part["type"] for part in content]
+            assert kinds == ["text", "image_url"]
+            assert content[0]["text"] == "что тут написано?"
+            assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+            assert any("HELLO 42" in text for text in message.replies)
         finally:
             await app.aclose()
             await memory.close()
