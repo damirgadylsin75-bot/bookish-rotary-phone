@@ -302,3 +302,51 @@ def test_stream_is_disabled_after_two_breaks(tmp_path: Path) -> None:
             await memory.close()
 
     asyncio.run(scenario())
+
+class FlakyAI:
+    """Первый ключ «зависает», второй отвечает."""
+
+    def __init__(self) -> None:
+        self.keys: list[str] = []
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        self.keys.append(str(kwargs.get("api_key")))
+        if len(self.keys) == 1:
+            raise AIError("модель не ответила за 180 с. Попробуй ещё раз")
+        return "ответ со второго ключа"
+
+
+def test_timeout_retries_with_another_key(tmp_path: Path) -> None:
+    """Зависший запрос повторяется другим ключом, а не падает с ошибкой."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "retry.sqlite3")
+        await memory.open()
+        settings = replace(_settings(tmp_path), ai_stream=False)
+        ai = FlakyAI()
+        app = BotApp(
+            settings,
+            ai=ai,  # type: ignore[arg-type]
+            memory=memory,
+            keys=KeyPool(["k1", "k2"]),
+        )
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            await app._process(
+                chat_id=9,
+                user_id=9,
+                username="u",
+                first_name="Имя",
+                text="привет",
+                reply_to=None,
+            )
+            assert len(ai.keys) == 2, "должно быть две попытки"
+            assert ai.keys[0] != ai.keys[1], "вторая попытка другим ключом"
+            assert any("ответ со второго ключа" in text for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

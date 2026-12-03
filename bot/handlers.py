@@ -43,6 +43,12 @@ SUMMARY_DIALOG_CHARS = 12000
 STATIC_CALLBACKS = {"расскажи, что ты умеешь", "что ты умеешь"}
 
 
+def _is_retryable(exc: AIError) -> bool:
+    """Сбой, при котором стоит попробовать другой ключ."""
+    text = str(exc).lower()
+    return "не ответила" in text or "сеть:" in text or "таймаут" in text
+
+
 @asynccontextmanager
 async def typing_indicator(bot: Bot, chat_id: int):
     """Показывает «печатает…», пока модель думает (обновляется каждые 4.5 с)."""
@@ -593,9 +599,11 @@ class BotApp:
                         + " с.",
                     )
                 tries = 0
+                last_key = ""
                 while True:
                     tries += 1
-                    lease = await self.keys.acquire()
+                    lease = await self.keys.acquire(avoid=last_key or None)
+                    last_key = lease.key
                     if lease.waited > 2:
                         log.info(
                             "Ключ выдан после ожидания %.0f c (chat %s)",
@@ -616,6 +624,16 @@ class BotApp:
                         if tries >= 3:
                             raise
                         continue
+                    except AIError as exc:
+                        # Таймаут или сетевой сбой: другой ключ часто помогает.
+                        if tries < 2 and _is_retryable(exc):
+                            log.info(
+                                "Повторю запрос другим ключом (%s, попытка %s)",
+                                exc,
+                                tries + 1,
+                            )
+                            continue
+                        raise
                     finally:
                         self.keys.release(lease)
 

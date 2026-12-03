@@ -232,7 +232,8 @@ class Settings:
             port_from_env=bool(port_raw),
             telegram_proxy=_env_first(*PROXY_ENV_NAMES),
             telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
-            ai_stream=_env_bool("AI_STREAM", True),
+            # Стрим у роутера нестабилен и не быстрее: по умолчанию выключен.
+            ai_stream=_env_bool("AI_STREAM", False),
         )
 
     def validate(self) -> list[str]:

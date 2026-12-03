@@ -91,18 +91,23 @@ class KeyPool:
         waves = max(1, math.ceil(max(1, position) / len(self._keys)))
         return waves * self._avg
 
-    def _free_key(self) -> str | None:
+    def _free_key(self, avoid: str | None = None) -> str | None:
         for key in self._keys:
-            if key not in self._busy:
+            if key not in self._busy and key != avoid:
                 return key
         return None
 
     # --- аренда -----------------------------------------------------------
-    async def acquire(self) -> Lease:
-        """Берёт свободный ключ или ждёт, пока один освободится."""
+    async def acquire(self, avoid: str | None = None) -> Lease:
+        """Берёт свободный ключ или ждёт, пока один освободится.
+
+        avoid — ключ, который только что подвёл: по возможности берём другой.
+        """
         if not self._keys:
             raise KeyPoolError("не задано ни одного API-ключа")
-        key = self._free_key()
+        key = self._free_key(avoid)
+        if key is None and avoid is not None:
+            key = self._free_key()  # кроме проблемного ничего нет — берём его
         if key is not None and not self.queued:
             self._busy[key] = time.monotonic()
             self.requests += 1
