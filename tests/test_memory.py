@@ -31,7 +31,7 @@ def test_memory_roundtrip(tmp_path: Path) -> None:
             assert await memory.pending_for_summary(42, keep_last=8) == []
 
             stats = await memory.stats()
-            assert stats == {"messages": 30, "chats": 1, "users": 1}
+            assert stats == {"messages": 30, "chats": 1, "users": 1, "requests": 0}
 
             overview = await memory.chat_overview(42)
             assert overview["messages"] == 30

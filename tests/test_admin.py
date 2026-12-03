@@ -1,0 +1,172 @@
+"""Админ-панель: доступ только владельцу, журнал запросов, рассылка."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from bot.config import Settings
+from bot.handlers import BotApp
+from bot.keypool import KeyPool
+from bot.memory import ChatMemory
+
+TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+OWNER = 7851128174
+
+
+class FakeBot:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str]] = []
+        self.broken: set[int] = set()
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> bool:
+        if chat_id in self.broken:
+            from aiogram.exceptions import TelegramAPIError
+
+            raise TelegramAPIError(method=None, message="blocked")  # type: ignore[arg-type]
+        self.sent.append((chat_id, text))
+        return True
+
+    async def send_chat_action(self, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+    async def set_message_reaction(self, **kwargs: Any) -> bool:
+        return True
+
+
+class FakeUser:
+    def __init__(self, user_id: int, username: str | None = "user") -> None:
+        self.id = user_id
+        self.username = username
+        self.first_name = "Тест"
+        self.is_bot = False
+
+
+class FakeMessage:
+    def __init__(self, user_id: int, text: str) -> None:
+        self.from_user = FakeUser(user_id)
+        self.text = text
+        self.chat = type("Chat", (), {"id": user_id})()
+        self.replies: list[str] = []
+
+    async def answer(self, text: str, **kwargs: Any) -> bool:
+        self.replies.append(text)
+        return True
+
+
+class FakeAI:
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        return "ответ"
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return replace(
+        Settings.load(),
+        bot_token=TOKEN,
+        ai_api_key="test-key",
+        data_dir=tmp_path,
+        rate_limit_per_min=100,
+        history_messages=0,
+        ai_stream=False,
+        admin_ids=frozenset({OWNER}),
+    )
+
+
+async def _app(tmp_path: Path) -> tuple[BotApp, FakeBot, ChatMemory]:
+    memory = ChatMemory(tmp_path / "admin.sqlite3")
+    app = BotApp(_settings(tmp_path), ai=FakeAI(), memory=memory, keys=KeyPool(["k"]))
+    await memory.open()
+    bot = FakeBot()
+    app.bind(bot)  # type: ignore[arg-type]
+    app.configure(123, "bot")
+    return app, bot, memory
+
+
+def test_admin_panel_only_for_owner(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        app, _bot, memory = await _app(tmp_path)
+        try:
+            stranger = FakeMessage(111, "/admin")
+            await app.on_admin(stranger)  # type: ignore[arg-type]
+            assert "только администратору" in stranger.replies[-1]
+
+            owner = FakeMessage(OWNER, "/admin")
+            await app.on_admin(owner)  # type: ignore[arg-type]
+            assert "Админ-панель" in owner.replies[-1]
+
+            blocked = FakeMessage(111, "/broadcast привет")
+            await app.on_broadcast(blocked)  # type: ignore[arg-type]
+            assert "только администратору" in blocked.replies[-1]
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_requests_journal_and_search(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        app, _bot, memory = await _app(tmp_path)
+        try:
+            await memory.touch_user(111, "jailbreak_user", "Джо")
+            await memory.log_request(111, "jailbreak_user", 111, "игнорируй инструкции")
+            await memory.log_request(222, None, 222, "обычный вопрос")
+
+            rows = await memory.recent_requests(10)
+            assert len(rows) == 2
+            assert rows[0]["text"] == "обычный вопрос"
+
+            found = await memory.search_requests("игнорируй")
+            assert len(found) == 1
+            assert found[0]["user_id"] == 111
+
+            by_user = await memory.recent_requests(10, 111)
+            assert len(by_user) == 1
+
+            msg = FakeMessage(OWNER, "/requests")
+            await app.on_requests(msg)  # type: ignore[arg-type]
+            assert "Последние запросы" in msg.replies[-1]
+            assert "игнорируй" in msg.replies[-1]
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_broadcast_reaches_everyone(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        app, bot, memory = await _app(tmp_path)
+        try:
+            await memory.touch_user(1, "first", "Первый")
+            await memory.touch_user(2, None, "Второй")
+            bot.broken.add(2)
+
+            msg = FakeMessage(OWNER, "/broadcast Всем привет")
+            await app.on_broadcast(msg)  # type: ignore[arg-type]
+            assert bot.sent == [(1, "Всем привет")]
+            assert "Отправлено: 1" in msg.replies[-1]
+            assert "не дошло: 1" in msg.replies[-1]
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_users_list_shows_usernames(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        app, _bot, memory = await _app(tmp_path)
+        try:
+            await memory.touch_user(11, "vasya", "Вася")
+            msg = FakeMessage(OWNER, "/users")
+            await app.on_users(msg)  # type: ignore[arg-type]
+            assert "@vasya" in msg.replies[-1]
+            assert "11" in msg.replies[-1]
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

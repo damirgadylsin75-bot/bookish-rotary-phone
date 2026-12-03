@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -39,6 +40,41 @@ def _load_extra_params() -> dict[str, Any]:
         return {}
     log.info("Дополнительные поля запроса к модели: %s", sorted(parsed))
     return parsed
+
+
+def _delta_text(data: dict[str, Any]) -> str:
+    """Текст из SSE-чанка (choices[0].delta.content)."""
+    choices = data.get("choices") or []
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    delta = first.get("delta") or {}
+    content = delta.get("content") if isinstance(delta, dict) else None
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        )
+    return str(content or "")
+
+
+def _error_from_body(status: int, body: bytes) -> str:
+    """Понятный текст ошибки из тела неуспешного потокового ответа."""
+    text = body.decode("utf-8", "replace").strip()
+    detail = ""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            detail = str(error.get("message") or "")
+        elif isinstance(error, str):
+            detail = error
+        else:
+            detail = str(data.get("message") or "")
+    detail = (detail or text)[:300].replace("\n", " ")
+    return "HTTP " + str(status) + (": " + detail if detail else "")
 
 
 class AIError(RuntimeError):
@@ -181,6 +217,60 @@ class AIClient:
                 await self._sleep(attempt - 1)
 
         raise AIError(self._with_hint(last_error))
+
+    async def stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 0,
+        api_key: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Отдаёт куски ответа по мере генерации (SSE).
+
+        Нужен для «живого» ответа: пользователь видит текст через секунду,
+        а не ждёт целиком. При любой ошибке бросает AIError — вызывающий
+        код может откатиться к обычному запросу.
+        """
+        payload: dict[str, Any] = {
+            "model": model or self._model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens and max_tokens > 0:
+            payload["max_tokens"] = max_tokens
+        payload.update(self._extra)
+        request_key = api_key or self._api_key
+        headers = (
+            {"Authorization": "Bearer " + request_key} if request_key else {}
+        )
+        url = self._urls[0]
+        try:
+            async with self._client.stream(
+                "POST", url, json=payload, headers=headers
+            ) as response:
+                if response.status_code >= 400:
+                    body = await response.aread()
+                    raise AIError(_error_from_body(response.status_code, body))
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if not chunk:
+                        continue
+                    if chunk == "[DONE]":
+                        break
+                    try:
+                        data = json.loads(chunk)
+                    except ValueError:
+                        continue
+                    piece = _delta_text(data)
+                    if piece:
+                        yield piece
+        except httpx.HTTPError as exc:
+            raise AIError("сеть: " + exc.__class__.__name__) from None
 
     # --- вспомогательное --------------------------------------------------
     @staticmethod

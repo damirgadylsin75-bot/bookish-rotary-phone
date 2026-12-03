@@ -46,6 +46,17 @@ CREATE TABLE IF NOT EXISTS summaries (
     summary    TEXT    NOT NULL,
     updated_at REAL    NOT NULL
 );
+
+-- Журнал запросов пользователей: нужен админу, чтобы видеть, что просят.
+CREATE TABLE IF NOT EXISTS requests (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL,
+    username   TEXT,
+    chat_id    INTEGER NOT NULL,
+    text       TEXT    NOT NULL,
+    created_at REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_requests_user ON requests(user_id, id);
 """
 
 
@@ -170,6 +181,58 @@ class ChatMemory:
             await self.db.execute("DELETE FROM summaries WHERE chat_id = ?", (chat_id,))
             await self.db.commit()
 
+    # --- журнал запросов (админ-панель) -----------------------------------
+    async def log_request(
+        self, user_id: int, username: str | None, chat_id: int, text: str
+    ) -> None:
+        async with self._write_lock:
+            await self.db.execute(
+                "INSERT INTO requests(user_id, username, chat_id, text, created_at)"
+                " VALUES(?, ?, ?, ?, ?)",
+                (user_id, username, chat_id, text[:1000], time.time()),
+            )
+            await self.db.commit()
+
+    async def recent_requests(
+        self, limit: int = 20, user_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT user_id, username, chat_id, text, created_at FROM requests"
+        params: tuple[Any, ...] = ()
+        if user_id is not None:
+            query += " WHERE user_id = ?"
+            params = (user_id,)
+        query += " ORDER BY id DESC LIMIT ?"
+        async with self.db.execute(query, params + (max(1, min(limit, 200)),)) as cursor:
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def search_requests(self, needle: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Поиск по журналу — удобно искать попытки «джейлбрейка»."""
+        pattern = "%" + needle.replace("%", "").replace("_", "") + "%"
+        async with self.db.execute(
+            "SELECT user_id, username, chat_id, text, created_at FROM requests"
+            " WHERE text LIKE ? ORDER BY id DESC LIMIT ?",
+            (pattern, max(1, min(limit, 200))),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def all_users(self) -> list[dict[str, Any]]:
+        async with self.db.execute(
+            "SELECT user_id, username, first_name, last_seen FROM users"
+            " ORDER BY last_seen DESC"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def prune_requests(self, keep: int = 5000) -> None:
+        """Держим журнал ограниченным: старые записи удаляем."""
+        await self.db.execute(
+            "DELETE FROM requests WHERE id <= (SELECT MAX(id) - ? FROM requests)",
+            (keep,),
+        )
+        await self.db.commit()
+
     # --- статистика -------------------------------------------------------
     async def stats(self) -> dict[str, int]:
         async with self.db.execute("SELECT COUNT(*) AS c FROM messages") as cursor:
@@ -178,7 +241,9 @@ class ChatMemory:
             chats = (await cursor.fetchone())["c"]
         async with self.db.execute("SELECT COUNT(*) AS c FROM users") as cursor:
             users = (await cursor.fetchone())["c"]
-        return {"messages": messages, "chats": chats, "users": users}
+        async with self.db.execute("SELECT COUNT(*) AS c FROM requests") as cursor:
+            requests = (await cursor.fetchone())["c"]
+        return {"messages": messages, "chats": chats, "users": users, "requests": requests}
 
     async def chat_overview(self, chat_id: int) -> dict[str, Any]:
         async with self.db.execute(

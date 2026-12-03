@@ -56,6 +56,7 @@ def _settings(tmp_path: Path) -> Settings:
         data_dir=tmp_path,
         rate_limit_per_min=100,
         history_messages=10,
+        ai_stream=False,  # стрим проверяем отдельно, здесь нужен обычный путь
     )
 
 

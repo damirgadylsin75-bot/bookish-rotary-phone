@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from aiogram import Bot, F, Router
-from aiogram.enums import ChatAction
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
@@ -103,6 +103,7 @@ class BotApp:
         self._semaphore = asyncio.Semaphore(settings.max_concurrency)
         self._summarizing: set[int] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._touched: dict[int, float] = {}
         self._started_at = time.time()
         self.router = self._build_router()
 
@@ -121,6 +122,12 @@ class BotApp:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
 
+    def _spawn(self, coro: Any) -> None:
+        """Запускает обработку в отдельной задаче (конкурентные пользователи)."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
     def _build_router(self) -> Router:
         router = Router(name="main")
         router.message.register(self.on_start, CommandStart())
@@ -129,6 +136,11 @@ class BotApp:
         router.message.register(self.on_memory, Command("memory"))
         router.message.register(self.on_stats, Command("stats"))
         router.message.register(self.on_ping, Command("ping"))
+        router.message.register(self.on_admin, Command("admin", "panel"))
+        router.message.register(self.on_users, Command("users", "participants"))
+        router.message.register(self.on_requests, Command("requests", "logs"))
+        router.message.register(self.on_find, Command("find", "search"))
+        router.message.register(self.on_broadcast, Command("broadcast", "say"))
         router.message.register(self.on_text, F.text)
         router.message.register(self.on_unsupported)
         router.callback_query.register(self.on_callback)
@@ -234,6 +246,170 @@ class BotApp:
         )
         await message.answer(text)
 
+    # --- админ-панель (только владелец) ------------------------------------
+    def _is_admin(self, user_id: int) -> bool:
+        return bool(self.settings.admin_ids) and user_id in self.settings.admin_ids
+
+    async def _deny_admin(self, message: Message) -> None:
+        await message.answer("Команда доступна только администратору бота.")
+
+    async def on_admin(self, message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        if not self._is_admin(user_id):
+            await self._deny_admin(message)
+            return
+        stats = await self.memory.stats()
+        text = (
+            "<b>🛠 Админ-панель</b>\n\n"
+            "Модель: <code>" + html_lib.escape(self.settings.ai_model) + "</code>\n"
+            "Пул: " + html_lib.escape(self.keys.describe()) + "\n"
+            "Аптайм: " + human_uptime(time.time() - self._started_at) + "\n"
+            "Пользователей: " + str(stats["users"])
+            + " · чатов: " + str(stats["chats"])
+            + " · запросов: " + str(stats["requests"]) + "\n\n"
+            "<b>Что можно</b>\n"
+            "/users — кто запускал бота (юзернеймы и id)\n"
+            "/requests — последние запросы\n"
+            "/requests 40 — больше строк\n"
+            "/requests @ник — запросы конкретного человека\n"
+            "/requests 7851128174 — то же по id\n"
+            "/find текст — поиск по журналу\n"
+            "/broadcast текст — сообщение всем участникам\n"
+            "/stats — цифры\n"
+            "/ping — задержка"
+        )
+        await message.answer(text)
+
+    async def on_users(self, message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        if not self._is_admin(user_id):
+            await self._deny_admin(message)
+            return
+        users = await self.memory.all_users()
+        if not users:
+            await message.answer("Пока никто не запускал бота.")
+            return
+        lines = ["<b>👥 Участники</b> — " + str(len(users))]
+        for row in users[:60]:
+            nick = (
+                ("@" + row["username"])
+                if row["username"]
+                else (row["first_name"] or "без ника")
+            )
+            lines.append(
+                html_lib.escape(str(nick))
+                + " · <code>"
+                + str(row["user_id"])
+                + "</code> · "
+                + time.strftime("%d.%m %H:%M", time.localtime(row["last_seen"]))
+            )
+        if len(users) > 60:
+            lines.append("…и ещё " + str(len(users) - 60))
+        await self._send_chunks(message, "\n".join(lines))
+
+    async def on_requests(self, message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        if not self._is_admin(user_id):
+            await self._deny_admin(message)
+            return
+        arg = (message.text or "").partition(" ")[2].strip()
+        limit = 12
+        target: int | None = None
+        if arg.isdigit():
+            if len(arg) >= 5:
+                target = int(arg)
+            else:
+                limit = max(1, min(int(arg), 60))
+        elif arg.startswith("@") and len(arg) > 1:
+            nick = arg[1:].lower()
+            users = await self.memory.all_users()
+            found = next(
+                (row["user_id"] for row in users if (row["username"] or "").lower() == nick),
+                None,
+            )
+            if found is None:
+                await message.answer("Такого юзернейма среди участников нет.")
+                return
+            target = int(found)
+        rows = await self.memory.recent_requests(limit, target)
+        if not rows:
+            await message.answer("Журнал запросов пуст.")
+            return
+        await self._send_chunks(message, self._format_requests(rows, "🗒 Последние запросы"))
+
+    async def on_find(self, message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        if not self._is_admin(user_id):
+            await self._deny_admin(message)
+            return
+        needle = (message.text or "").partition(" ")[2].strip()
+        if not needle:
+            await message.answer("Как пользоваться: /find слово или фраза")
+            return
+        rows = await self.memory.search_requests(needle, 15)
+        if not rows:
+            await message.answer("Ничего не нашёл по запросу «" + html_lib.escape(needle) + "».")
+            return
+        await self._send_chunks(
+            message, self._format_requests(rows, "🔍 Найдено по «" + needle + "»")
+        )
+
+    async def on_broadcast(self, message: Message) -> None:
+        user_id = message.from_user.id if message.from_user else 0
+        if not self._is_admin(user_id):
+            await self._deny_admin(message)
+            return
+        bot = self.bot
+        if bot is None:
+            return
+        payload = (message.text or "").partition(" ")[2].strip()
+        if not payload:
+            await message.answer("Как пользоваться: /broadcast текст сообщения")
+            return
+        users = await self.memory.all_users()
+        if not users:
+            await message.answer("Некому отправлять: бота ещё никто не запускал.")
+            return
+        sent = 0
+        failed = 0
+        for row in users:
+            try:
+                await bot.send_message(int(row["user_id"]), payload, parse_mode=None)
+                sent += 1
+            except TelegramAPIError:
+                failed += 1
+            await asyncio.sleep(0.05)
+        await message.answer(
+            "📣 Отправлено: "
+            + str(sent)
+            + ", не дошло: "
+            + str(failed)
+            + " из "
+            + str(len(users))
+        )
+
+    async def _send_chunks(self, message: Message, text: str) -> None:
+        for chunk in split_html(text) or ["…"]:
+            await message.answer(chunk)
+
+    @staticmethod
+    def _format_requests(rows: list[dict[str, Any]], title: str) -> str:
+        lines = ["<b>" + title + "</b> — " + str(len(rows))]
+        for row in rows:
+            nick = ("@" + row["username"]) if row["username"] else "без ника"
+            lines.append(
+                "\n<b>"
+                + html_lib.escape(str(nick))
+                + "</b> <code>"
+                + str(row["user_id"])
+                + "</code> "
+                + time.strftime("%d.%m %H:%M", time.localtime(row["created_at"]))
+                + "\n<blockquote>"
+                + html_lib.escape(str(row["text"])[:220])
+                + "</blockquote>"
+            )
+        return "\n".join(lines)
+
     # --- обычный текст ----------------------------------------------------
     async def on_text(self, message: Message) -> None:
         if message.from_user is None or message.from_user.is_bot:
@@ -248,13 +424,17 @@ class BotApp:
         if not text:
             await message.answer("Я здесь — напиши, чем помочь 🙂")
             return
-        await self._process(
-            chat_id=message.chat.id,
-            user_id=message.from_user.id,
-            username=message.from_user.username,
-            first_name=message.from_user.first_name,
-            text=text,
-            reply_to=message,
+        # Каждый запрос живёт отдельной задачей: один медленный ответ не
+        # задерживает остальных пользователей.
+        self._spawn(
+            self._process(
+                chat_id=message.chat.id,
+                user_id=message.from_user.id,
+                username=message.from_user.username,
+                first_name=message.from_user.first_name,
+                text=text,
+                reply_to=message,
+            )
         )
 
     async def on_unsupported(self, message: Message) -> None:
@@ -280,13 +460,15 @@ class BotApp:
         if data.lower() in STATIC_CALLBACKS:
             await self._edit_message(bot, message, self._help_text(), None)
             return
-        await self._process(
-            chat_id=message.chat.id,
-            user_id=call.from_user.id,
-            username=call.from_user.username,
-            first_name=call.from_user.first_name,
-            text="Пользователь нажал кнопку: «" + data + "»",
-            reply_to=None,
+        self._spawn(
+            self._process(
+                chat_id=message.chat.id,
+                user_id=call.from_user.id,
+                username=call.from_user.username,
+                first_name=call.from_user.first_name,
+                text="Пользователь нажал кнопку: «" + data + "»",
+                reply_to=None,
+            )
         )
 
     async def _handle_system(self, bot: Bot, message: Any, action: str) -> None:
@@ -333,66 +515,182 @@ class BotApp:
             await self._send(bot, chat_id, "Напиши сообщение текстом 🙂")
             return
 
-        await self.memory.touch_user(user_id, username, first_name)
-        await self.memory.add_message(chat_id, user_id, "user", text)
-        context = await self._build_context(chat_id)
+        await self._remember_user(user_id, username, first_name)
+        await self.memory.log_request(user_id, username, chat_id, text)
+        context = await self._context_for(chat_id, user_id, text)
 
         try:
-            async with typing_indicator(bot, chat_id):
-                async with self._semaphore:
-                    # Ключ арендуется на один запрос: занятые ключи не делятся
-                    # между пользователями, остальные ждут в очереди.
-                    if self.keys.free == 0:
-                        position = self.keys.position()
-                        eta = self.keys.eta_seconds(position)
-                        await self._send(
-                            bot,
-                            chat_id,
-                            "⏳ Все ключи заняты — ты "
-                            + str(position)
-                            + "-й в очереди, ожидание ≈ "
-                            + str(max(1, int(round(eta))))
-                            + " с.",
-                        )
-                    lease = await self.keys.acquire()
-                    if lease.waited > 2:
-                        log.info(
-                            "Ключ выдан после ожидания %.0f c (chat %s)",
-                            lease.waited,
-                            chat_id,
-                        )
-                    try:
-                        raw = await self.ai.chat(
-                            context,
-                            temperature=self.settings.temperature,
-                            max_tokens=self.settings.max_output_tokens,
-                            api_key=lease.key,
-                        )
-                    finally:
-                        self.keys.release(lease)
+            raw = await self._ask_model(bot, chat_id, user_id, context, reply_to)
         except KeyPoolError as exc:
             log.error("Пул ключей пуст: %s", exc)
             await self._send(bot, chat_id, "😔 Ключи API не настроены: LLM_API_KEYS пуст.")
             return
         except AIError as exc:
             log.warning("Ошибка модели (chat %s): %s", chat_id, exc)
-            await self._send(
-                bot,
-                chat_id,
-                "😔 Не удалось получить ответ от модели. Проверь ключ API и лимиты, затем попробуй ещё раз.",
-            )
+            await self._send(bot, chat_id, "😔 Модель не ответила. Попробуй ещё раз через минуту.")
             return
         except Exception:
             log.exception("Неожиданная ошибка при обращении к модели")
             await self._send(bot, chat_id, "😔 Что-то пошло не так. Попробуй ещё раз.")
             return
 
+        if raw is None:
+            return  # ответ уже показан стримом
+
         reply = parse_reply(raw)
-        plain = html_to_plain(reply.text) or "(пустой ответ)"
-        await self.memory.add_message(chat_id, user_id, "assistant", plain)
+        if self.settings.history_messages > 0:
+            plain = html_to_plain(reply.text) or "(пустой ответ)"
+            await self.memory.add_message(chat_id, user_id, "assistant", plain)
         await self._send_reply(chat_id, reply, reply_to)
         if self.settings.history_messages > 0:
             self._schedule_summary(chat_id)
+
+    async def _remember_user(
+        self, user_id: int, username: str | None, first_name: str | None
+    ) -> None:
+        """Регистрируем участника, но не чаще раза в 5 минут: база не пухнет."""
+        now = time.monotonic()
+        if now - self._touched.get(user_id, 0.0) < 300:
+            return
+        self._touched[user_id] = now
+        await self.memory.touch_user(user_id, username, first_name)
+
+    async def _context_for(
+        self, chat_id: int, user_id: int, text: str
+    ) -> list[dict[str, str]]:
+        """Контекст запроса: без памяти — только промпт и текущее сообщение."""
+        if self.settings.history_messages <= 0:
+            return [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": text},
+            ]
+        await self.memory.add_message(chat_id, user_id, "user", text)
+        return await self._build_context(chat_id)
+
+    async def _ask_model(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user_id: int,
+        context: list[dict[str, str]],
+        reply_to: Message | None,
+    ) -> str | None:
+        """Запрос к модели: стрим в сообщение или обычный ответ (None = уже показан)."""
+        async with typing_indicator(bot, chat_id):
+            async with self._semaphore:
+                if self.keys.free == 0:
+                    position = self.keys.position()
+                    eta = self.keys.eta_seconds(position)
+                    await self._send(
+                        bot,
+                        chat_id,
+                        "⏳ Все ключи заняты — ты "
+                        + str(position)
+                        + "-й в очереди, ожидание ≈ "
+                        + str(max(1, int(round(eta))))
+                        + " с.",
+                    )
+                lease = await self.keys.acquire()
+                if lease.waited > 2:
+                    log.info("Ключ выдан после ожидания %.0f c (chat %s)", lease.waited, chat_id)
+                try:
+                    if self.settings.ai_stream and hasattr(self.ai, "stream"):
+                        streamed = await self._stream_answer(
+                            bot, chat_id, user_id, context, reply_to, lease.key
+                        )
+                        if streamed:
+                            return None
+                    return await self.ai.chat(
+                        context,
+                        temperature=self.settings.temperature,
+                        max_tokens=self.settings.max_output_tokens,
+                        api_key=lease.key,
+                    )
+                finally:
+                    self.keys.release(lease)
+
+    async def _stream_answer(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user_id: int,
+        context: list[dict[str, str]],
+        reply_to: Message | None,
+        api_key: str,
+    ) -> bool:
+        """Показывает ответ по мере генерации. False — стрим не вышел, пробуем обычно."""
+        placeholder: Any = None
+        pieces: list[str] = []
+        last_edit = 0.0
+        try:
+            async for piece in self.ai.stream(
+                context,
+                temperature=self.settings.temperature,
+                max_tokens=self.settings.max_output_tokens,
+                api_key=api_key,
+            ):
+                pieces.append(piece)
+                now = time.monotonic()
+                if now - last_edit < 1.2:
+                    continue
+                draft = "".join(pieces).strip()
+                if not draft:
+                    continue
+                last_edit = now
+                if placeholder is None:
+                    with suppress(TelegramAPIError):
+                        placeholder = await bot.send_message(
+                            chat_id, draft[:4000], parse_mode=None
+                        )
+                elif placeholder is not None:
+                    with suppress(TelegramAPIError):
+                        await bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=placeholder.message_id,
+                            text=draft[:4000],
+                            parse_mode=None,
+                        )
+        except AIError as exc:
+            if not pieces:
+                log.info("Стрим недоступен (%s), отвечаю обычным запросом", exc)
+                return False
+            log.warning("Стрим оборвался: %s", exc)
+
+        full = "".join(pieces).strip()
+        if not full:
+            return False
+        reply = parse_reply(full)
+        if self.settings.history_messages > 0:
+            await self.memory.add_message(
+                chat_id, user_id, "assistant", html_to_plain(reply.text) or "(пустой ответ)"
+            )
+            self._schedule_summary(chat_id)
+        chunks = split_html(reply.text) or ["Готово."]
+        if placeholder is None:
+            # Всё пришло за один интервал: показываем как обычный ответ.
+            await self._send_reply(chat_id, reply, reply_to)
+            return True
+        if len(chunks) > 1:
+            # Длинный ответ: убираем черновик и шлём нормальными сообщениями.
+            with suppress(TelegramAPIError):
+                await bot.delete_message(chat_id, int(placeholder.message_id))
+            await self._send_reply(chat_id, reply, reply_to)
+            return True
+        with suppress(TelegramAPIError):
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=placeholder.message_id,
+                text=chunks[0],
+                parse_mode=ParseMode.HTML,
+            )
+        if reply.reaction and reply_to is not None and reply_to.message_id:
+            with suppress(TelegramAPIError):
+                await bot.set_message_reaction(
+                    chat_id=chat_id,
+                    message_id=reply_to.message_id,
+                    reaction=[ReactionTypeEmoji(emoji=reply.reaction)],
+                )
+        return True
 
     async def _build_context(self, chat_id: int) -> list[dict[str, str]]:
         keep = self.settings.history_messages

@@ -52,6 +52,13 @@ def _env_keys() -> tuple[str, ...]:
     return tuple(keys)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env(name).lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off", "нет"}
+
+
 def _env_int(name: str, default: int) -> int:
     raw = _env(name)
     if not raw:
@@ -124,6 +131,8 @@ class Settings:
     port_from_env: bool = False
     telegram_proxy: str = ""
     telegram_api_url: str = ""
+    # Показывать ответ по мере генерации (SSE) вместо ожидания целиком.
+    ai_stream: bool = True
 
     @property
     def proxy_candidates(self) -> list[tuple[str, str]]:
@@ -220,6 +229,7 @@ class Settings:
             port_from_env=bool(port_raw),
             telegram_proxy=_env_first(*PROXY_ENV_NAMES),
             telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
+            ai_stream=_env_bool("AI_STREAM", True),
         )
 
     def validate(self) -> list[str]:
