@@ -179,3 +179,13 @@ def test_parse_url_button() -> None:
     parsed = parse_reply(raw)
     assert parsed.inline_rows[0][0].url == "https://example.com"
     assert parsed.inline_rows[0][0].data is None
+def test_reveal_parts_grow_to_full_text() -> None:
+    from bot.telegram_ui import reveal_parts
+
+    text = "Один два три четыре пять шесть семь восемь девять десять"
+    parts = reveal_parts(text, steps=4)
+    assert parts[-1] == text
+    assert len(parts) >= 2
+    lengths = [len(part) for part in parts]
+    assert lengths == sorted(lengths), "куски только растут"
+    assert all(part == text[: len(part)] for part in parts), "куски — префиксы текста"

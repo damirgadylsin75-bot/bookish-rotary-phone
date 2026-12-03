@@ -443,3 +443,23 @@ def reply_remove_markup():
     from aiogram.types import ReplyKeyboardRemove
 
     return ReplyKeyboardRemove()
+
+def reveal_parts(text: str, steps: int = 8) -> list[str]:
+    """Куски текста для эффекта печатания: растут до полного, по границам слов."""
+    total = len(text)
+    if total == 0:
+        return []
+    steps = max(2, min(steps, 12))
+    parts: list[str] = []
+    for index in range(1, steps + 1):
+        end = max(1, round(total * index / steps))
+        if 0 < end < total:
+            space = text.rfind(" ", end - 40, end)
+            if space > 0:
+                end = space
+        piece = text[:end]
+        if not parts or piece != parts[-1]:
+            parts.append(piece)
+    if parts and parts[-1] != text:
+        parts.append(text)
+    return parts or [text]

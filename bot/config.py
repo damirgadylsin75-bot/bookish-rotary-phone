@@ -135,7 +135,9 @@ class Settings:
     telegram_proxy: str = ""
     telegram_api_url: str = ""
     # Показывать ответ по мере генерации (SSE) вместо ожидания целиком.
-    ai_stream: bool = True
+    ai_stream: bool = False
+    # Показывать готовый текст «по кусочкам» — эффект печатания без риска обрыва.
+    ai_typing: bool = True
 
     @property
     def proxy_candidates(self) -> list[tuple[str, str]]:
@@ -234,6 +236,7 @@ class Settings:
             telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
             # Стрим у роутера нестабилен и не быстрее: по умолчанию выключен.
             ai_stream=_env_bool("AI_STREAM", False),
+            ai_typing=_env_bool("AI_TYPING", True),
         )
 
     def validate(self) -> list[str]:

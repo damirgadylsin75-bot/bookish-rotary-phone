@@ -350,3 +350,36 @@ def test_timeout_retries_with_another_key(tmp_path: Path) -> None:
             await memory.close()
 
     asyncio.run(scenario())
+
+def test_typing_reveal_edits_message_to_full_html(tmp_path: Path) -> None:
+    """Эффект печатания: один и тот же сообщение догоняется до полного HTML."""
+
+    class LongAI:
+        async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+            return "<b>Заголовок</b>\n" + "Очень длинный ответ. " * 30
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "reveal.sqlite3")
+        await memory.open()
+        settings = replace(_settings(tmp_path), ai_stream=False, ai_typing=True)
+        app = BotApp(settings, ai=LongAI(), memory=memory, keys=KeyPool(["k"]))  # type: ignore[arg-type]
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            await app._process(
+                chat_id=8,
+                user_id=8,
+                username="u",
+                first_name="Имя",
+                text="дай длинный ответ",
+                reply_to=None,
+            )
+            assert len(bot.sent) == 1, "сообщение должно быть одно"
+            assert bot.edits, "должны быть правки с нарастающим текстом"
+            assert "<b>Заголовок</b>" in bot.edits[-1], "финал — с HTML"
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

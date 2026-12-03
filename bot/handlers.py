@@ -30,6 +30,7 @@ from .telegram_ui import (
     ParsedReply,
     html_to_plain,
     parse_reply,
+    reveal_parts,
     split_html,
 )
 
@@ -549,7 +550,10 @@ class BotApp:
         if self.settings.history_messages > 0:
             plain = html_to_plain(reply.text) or "(пустой ответ)"
             await self.memory.add_message(chat_id, user_id, "assistant", plain)
-        await self._send_reply(chat_id, reply, reply_to)
+        if self.settings.ai_typing:
+            await self._send_typing_reveal(chat_id, reply, reply_to)
+        else:
+            await self._send_reply(chat_id, reply, reply_to)
         if self.settings.history_messages > 0:
             self._schedule_summary(chat_id)
 
@@ -807,6 +811,80 @@ class BotApp:
             messages.append({"role": "system", "content": memory_header(summary)})
         messages.extend(history)
         return messages
+
+
+    async def _send_typing_reveal(
+        self,
+        chat_id: int,
+        reply: ParsedReply,
+        reply_to: Message | None,
+    ) -> None:
+        """Досылает готовый ответ «по кусочкам» — видно, как бот печатает.
+
+        Сначала идёт простым текстом (частичный HTML невалиден), в конце
+        сообщение переписывается с разметкой. Обрывов тут быть не может:
+        текст уже получен целиком.
+        """
+        bot = self.bot
+        chunks = split_html(reply.text) or ["Готово."]
+        plain = html_to_plain(reply.text)
+        if bot is None or len(chunks) > 1 or len(plain) < 160:
+            await self._send_reply(chat_id, reply, reply_to)
+            return
+
+        parts = reveal_parts(plain, steps=8)
+        sent: Any = None
+        if reply_to is not None:
+            with suppress(TelegramAPIError):
+                sent = await reply_to.answer(parts[0], parse_mode=None)
+        if sent is None:
+            with suppress(TelegramAPIError):
+                sent = await bot.send_message(chat_id, parts[0], parse_mode=None)
+        if sent is None:
+            await self._send_reply(chat_id, reply, reply_to)
+            return
+
+        failed = False
+        for part in parts[1:]:
+            await asyncio.sleep(0.5)
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=sent.message_id,
+                    text=part[:4000],
+                    parse_mode=None,
+                )
+            except TelegramAPIError:
+                failed = True
+                break
+        if failed:
+            await self._send_reply(chat_id, reply, reply_to)
+            return
+
+        done = False
+        with suppress(TelegramAPIError):
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=sent.message_id,
+                text=chunks[0],
+                parse_mode=ParseMode.HTML,
+            )
+            done = True
+        if not done:
+            with suppress(TelegramAPIError):
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=sent.message_id,
+                    text=plain[:4000],
+                    parse_mode=None,
+                )
+        if reply.reaction and reply_to is not None and reply_to.message_id:
+            with suppress(TelegramAPIError):
+                await bot.set_message_reaction(
+                    chat_id=chat_id,
+                    message_id=reply_to.message_id,
+                    reaction=[ReactionTypeEmoji(emoji=reply.reaction)],
+                )
 
     async def _send_reply(self, chat_id: int, reply: ParsedReply, reply_to: Message | None) -> None:
         bot = self.bot
