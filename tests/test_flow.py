@@ -193,6 +193,25 @@ def test_queue_notice_when_all_keys_busy(tmp_path: Path) -> None:
 
     asyncio.run(scenario())
 
+
+
+class FakeMessage:
+    """Минимальное сообщение для проверки команд."""
+
+    def __init__(self, user_id: int, text: str) -> None:
+        self.from_user = type(
+            "User",
+            (),
+            {"id": user_id, "username": "u", "first_name": "Имя", "is_bot": False},
+        )()
+        self.text = text
+        self.chat = type("Chat", (), {"id": user_id})()
+        self.replies: list[str] = []
+
+    async def answer(self, text: str, **kwargs: Any) -> bool:
+        self.replies.append(text)
+        return True
+
 class StreamingBot:
     """Заглушка бота с редактированием сообщений (для стрима)."""
 
@@ -378,6 +397,48 @@ def test_typing_reveal_edits_message_to_full_html(tmp_path: Path) -> None:
             assert len(bot.sent) == 1, "сообщение должно быть одно"
             assert bot.edits, "должны быть правки с нарастающим текстом"
             assert "<b>Заголовок</b>" in bot.edits[-1], "финал — с HTML"
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+class DeepAI:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        self.calls.append(kwargs)
+        return "глубокий ответ"
+
+
+def test_deep_command_asks_model_to_think(tmp_path: Path) -> None:
+    """/deep question — запрос уходит с включёнными рассуждениями."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "deep.sqlite3")
+        await memory.open()
+        settings = replace(_settings(tmp_path), ai_stream=False)
+        ai = DeepAI()
+        app = BotApp(settings, ai=ai, memory=memory, keys=KeyPool(["k"]))  # type: ignore[arg-type]
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            message = FakeMessage(42, "/deep объясни корутины")
+            await app.on_deep(message)  # type: ignore[arg-type]
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if message.replies:
+                    break
+            assert ai.calls, "модель должна получить запрос"
+            assert ai.calls[0].get("deep") is True
+            # ответ уходит в reply_to, а не отдельным сообщением
+            assert any("глубокий ответ" in text for text in message.replies)
+
+            hint = FakeMessage(42, "/deep")
+            await app.on_deep(hint)  # type: ignore[arg-type]
+            assert "Глубокий режим" in hint.replies[-1]
         finally:
             await app.aclose()
             await memory.close()

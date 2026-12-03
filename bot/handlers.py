@@ -145,6 +145,7 @@ class BotApp:
         router.message.register(self.on_memory, Command("memory"))
         router.message.register(self.on_stats, Command("stats"))
         router.message.register(self.on_ping, Command("ping"))
+        router.message.register(self.on_deep, Command("deep", "think"))
         router.message.register(self.on_admin, Command("admin", "panel"))
         router.message.register(self.on_users, Command("users", "participants"))
         router.message.register(self.on_requests, Command("requests", "logs"))
@@ -201,6 +202,7 @@ class BotApp:
                 "/memory — что я помню об этом чате",
                 "/reset — очистить память",
                 "/ping — проверка связи",
+            "/deep вопрос — подумать подольше (1–2 минуты)",
                 "",
                 "Просто напиши вопрос — и поехали 🙂",
             ]
@@ -446,6 +448,31 @@ class BotApp:
             )
         )
 
+
+    async def on_deep(self, message: Message) -> None:
+        """Глубокий режим на один вопрос: модель сначала думает."""
+        if message.from_user is None or message.from_user.is_bot:
+            return
+        question = (message.text or "").partition(" ")[2].strip()
+        if not question:
+            await message.answer(
+                "🧠 <b>Глубокий режим</b>\n"
+                "Модель сначала подумает над задачей (1–2 минуты), зато ответ глубже.\n\n"
+                "Как пользоваться: <code>/deep твой вопрос</code>"
+            )
+            return
+        self._spawn(
+            self._process(
+                chat_id=message.chat.id,
+                user_id=message.from_user.id,
+                username=message.from_user.username,
+                first_name=message.from_user.first_name,
+                text=question,
+                reply_to=message,
+                deep=True,
+            )
+        )
+
     async def on_unsupported(self, message: Message) -> None:
         if message.from_user is None or message.from_user.is_bot:
             return
@@ -506,6 +533,7 @@ class BotApp:
         first_name: str | None,
         text: str,
         reply_to: Message | None,
+        deep: bool = False,
     ) -> None:
         bot = self.bot
         if bot is None:
@@ -529,7 +557,7 @@ class BotApp:
         context = await self._context_for(chat_id, user_id, text)
 
         try:
-            raw = await self._ask_model(bot, chat_id, user_id, context, reply_to)
+            raw = await self._ask_model(bot, chat_id, user_id, context, reply_to, deep)
         except KeyPoolError as exc:
             log.error("Пул ключей пуст: %s", exc)
             await self._send(bot, chat_id, "😔 Ключи API не настроены: LLM_API_KEYS пуст.")
@@ -586,6 +614,7 @@ class BotApp:
         user_id: int,
         context: list[dict[str, str]],
         reply_to: Message | None,
+        deep: bool = False,
     ) -> str | None:
         """Запрос к модели: стрим в сообщение или обычный ответ (None = уже показан)."""
         async with typing_indicator(bot, chat_id):
@@ -616,7 +645,7 @@ class BotApp:
                         )
                     try:
                         return await self._call_model(
-                            bot, chat_id, user_id, context, reply_to, lease.key
+                            bot, chat_id, user_id, context, reply_to, lease.key, deep
                         )
                     except AIAuthError as exc:
                         # Провайдер не принял ключ: убираем его и берём следующий.
@@ -649,6 +678,7 @@ class BotApp:
         context: list[dict[str, str]],
         reply_to: Message | None,
         api_key: str,
+        deep: bool = False,
     ) -> str | None:
         """Один вызов модели конкретным ключом: стрим, при сбое — обычный ответ."""
         draft: Any = None
@@ -659,7 +689,7 @@ class BotApp:
         )
         if streaming:
             done, draft = await self._stream_answer(
-                bot, chat_id, user_id, context, reply_to, api_key
+                bot, chat_id, user_id, context, reply_to, api_key, deep
             )
             if done:
                 return None
@@ -670,6 +700,7 @@ class BotApp:
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_output_tokens,
             api_key=api_key,
+            deep=deep,
         )
         if draft is not None:
             reply = parse_reply(raw)
@@ -688,6 +719,7 @@ class BotApp:
         context: list[dict[str, str]],
         reply_to: Message | None,
         api_key: str,
+        deep: bool = False,
     ) -> tuple[bool, Any]:
         """Показывает ответ по мере генерации.
 
@@ -703,6 +735,7 @@ class BotApp:
                 temperature=self.settings.temperature,
                 max_tokens=self.settings.max_output_tokens,
                 api_key=api_key,
+                deep=deep,
             ):
                 pieces.append(piece)
                 now = time.monotonic()
@@ -840,7 +873,7 @@ class BotApp:
         if sent is None:
             with suppress(TelegramAPIError):
                 sent = await bot.send_message(chat_id, parts[0], parse_mode=None)
-        if sent is None:
+        if sent is None or getattr(sent, "message_id", None) is None:
             await self._send_reply(chat_id, reply, reply_to)
             return
 

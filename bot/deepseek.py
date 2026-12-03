@@ -140,6 +140,7 @@ class AIClient:
         temperature: float = 0.7,
         max_tokens: int = 1200,
         api_key: str | None = None,
+        deep: bool = False,
     ) -> str:
         """Возвращает текст ответа модели. Бросает AIError при неудаче."""
         payload: dict[str, Any] = {
@@ -153,6 +154,10 @@ class AIClient:
             payload["max_tokens"] = max_tokens
         # Дополнительные поля запроса (например отключение «думания») — из env.
         payload.update(self._extra)
+        if deep:
+            # «Глубокий» режим на один запрос: возвращаем модели рассуждения.
+            payload.pop("thinking", None)
+            payload["reasoning_effort"] = "low"
         # Ключ приходит из пула: на каждый запрос свой, чтобы один ключ
         # не обслуживал двух пользователей одновременно.
         request_key = api_key or self._api_key
@@ -236,6 +241,7 @@ class AIClient:
         temperature: float = 0.7,
         max_tokens: int = 0,
         api_key: str | None = None,
+        deep: bool = False,
     ) -> AsyncIterator[str]:
         """Отдаёт куски ответа по мере генерации (SSE).
 
@@ -252,6 +258,9 @@ class AIClient:
         if max_tokens and max_tokens > 0:
             payload["max_tokens"] = max_tokens
         payload.update(self._extra)
+        if deep:
+            payload.pop("thinking", None)
+            payload["reasoning_effort"] = "low"
         request_key = api_key or self._api_key
         headers = (
             {"Authorization": "Bearer " + request_key} if request_key else {}
