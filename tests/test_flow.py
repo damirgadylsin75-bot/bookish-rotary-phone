@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from bot.config import Settings
+from bot.deepseek import AIError
 from bot.handlers import BotApp
 from bot.keypool import KeyPool
 from bot.memory import ChatMemory
@@ -186,6 +187,86 @@ def test_queue_notice_when_all_keys_busy(tmp_path: Path) -> None:
             app.keys.release(lease)
             await asyncio.wait_for(task, timeout=3)
             assert any("готовый ответ" in text for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+class StreamingBot:
+    """Заглушка бота с редактированием сообщений (для стрима)."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, Any]] = []
+        self.edits: list[str] = []
+        self.deleted: list[int] = []
+        self.actions: list[Any] = []
+        self.reactions: list[dict[str, Any]] = []
+        self._next_id = 100
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> Any:
+        self.sent.append((text, kwargs.get("reply_markup")))
+        self._next_id += 1
+        return type("Msg", (), {"message_id": self._next_id, "chat": None})()
+
+    async def edit_message_text(self, **kwargs: Any) -> bool:
+        self.edits.append(kwargs.get("text", ""))
+        return True
+
+    async def delete_message(self, chat_id: int, message_id: int) -> bool:
+        self.deleted.append(message_id)
+        return True
+
+    async def send_chat_action(self, *args: Any, **kwargs: Any) -> bool:
+        self.actions.append(args)
+        return True
+
+    async def set_message_reaction(self, **kwargs: Any) -> bool:
+        self.reactions.append(kwargs)
+        return True
+
+
+class BrokenStreamAI:
+    """Стрим обрывается посередине, обычный запрос отвечает целиком."""
+
+    def __init__(self) -> None:
+        self.stream_calls = 0
+        self.chat_calls = 0
+
+    async def stream(self, messages: list[dict[str, str]], **kwargs: Any):
+        self.stream_calls += 1
+        yield "Начало ответа"
+        raise AIError("сеть: ReadTimeout")
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        self.chat_calls += 1
+        return "Полный ответ после обрыва"
+
+
+def test_stream_break_falls_back_to_full_answer(tmp_path: Path) -> None:
+    """Если стрим оборвался, черновик переписывается полным ответом."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "stream.sqlite3")
+        await memory.open()
+        settings = replace(_settings(tmp_path), ai_stream=True)
+        ai = BrokenStreamAI()
+        app = BotApp(settings, ai=ai, memory=memory, keys=KeyPool(["k"]))  # type: ignore[arg-type]
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            await app._process(
+                chat_id=5,
+                user_id=5,
+                username="u",
+                first_name="Имя",
+                text="привет",
+                reply_to=None,
+            )
+            assert ai.stream_calls == 1
+            assert ai.chat_calls == 1, "после обрыва должен быть обычный запрос"
+            assert any("Полный ответ после обрыва" in edit for edit in bot.edits), bot.edits
         finally:
             await app.aclose()
             await memory.close()

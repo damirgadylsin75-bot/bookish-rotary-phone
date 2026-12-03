@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 _RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # Потолок, до которого поднимаем max_tokens, если модель вернула пустой ответ.
 _MAX_TOKENS_CEILING = 8000
+# Сколько ждём очередной кусок стрима: дольше — считаем поток мёртвым.
+_STREAM_IDLE = 45.0
 _VERSION_SUFFIX_RE = re.compile(r"/v\d+[A-Za-z0-9.-]*$")
 _404_HINT = (
     " Проверьте LLM_BASE_URL/DEEPSEEK_BASE_URL: нужен OpenAI-совместимый адрес "
@@ -257,7 +259,11 @@ class AIClient:
         url = self._urls[0]
         try:
             async with self._client.stream(
-                "POST", url, json=payload, headers=headers
+                "POST",
+                url,
+                json=payload,
+                headers=headers,
+                timeout=httpx.Timeout(self._timeout, connect=15.0, read=_STREAM_IDLE),
             ) as response:
                 if response.status_code in (401, 403):
                     body = await response.aread()

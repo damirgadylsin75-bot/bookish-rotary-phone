@@ -626,19 +626,30 @@ class BotApp:
         reply_to: Message | None,
         api_key: str,
     ) -> str | None:
-        """Один вызов модели конкретным ключом: стрим или обычный ответ."""
+        """Один вызов модели конкретным ключом: стрим, при сбое — обычный ответ."""
+        draft: Any = None
         if self.settings.ai_stream and hasattr(self.ai, "stream"):
-            streamed = await self._stream_answer(
+            done, draft = await self._stream_answer(
                 bot, chat_id, user_id, context, reply_to, api_key
             )
-            if streamed:
+            if done:
                 return None
-        return await self.ai.chat(
+            # Стрим оборвался: доделываем обычным запросом и переписываем черновик.
+            log.info("Стрим прервался, догоняю ответ обычным запросом (chat %s)", chat_id)
+        raw = await self.ai.chat(
             context,
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_output_tokens,
             api_key=api_key,
         )
+        if draft is not None:
+            reply = parse_reply(raw)
+            await self._remember_reply(chat_id, user_id, reply)
+            await self._render_into_draft(
+                bot, chat_id, user_id, draft, reply, reply_to
+            )
+            return None
+        return raw
 
     async def _stream_answer(
         self,
@@ -648,8 +659,12 @@ class BotApp:
         context: list[dict[str, str]],
         reply_to: Message | None,
         api_key: str,
-    ) -> bool:
-        """Показывает ответ по мере генерации. False — стрим не вышел, пробуем обычно."""
+    ) -> tuple[bool, Any]:
+        """Показывает ответ по мере генерации.
+
+        Возвращает (готово, черновик): готово=False — нужно доделать обычным
+        запросом, а черновик (если есть) надо переписать итоговым текстом.
+        """
         placeholder: Any = None
         pieces: list[str] = []
         last_edit = 0.0
@@ -673,7 +688,7 @@ class BotApp:
                         placeholder = await bot.send_message(
                             chat_id, draft[:4000], parse_mode=None
                         )
-                elif placeholder is not None:
+                else:
                     with suppress(TelegramAPIError):
                         await bot.edit_message_text(
                             chat_id=chat_id,
@@ -682,38 +697,63 @@ class BotApp:
                             parse_mode=None,
                         )
         except AIError as exc:
-            if not pieces:
-                log.info("Стрим недоступен (%s), отвечаю обычным запросом", exc)
-                return False
-            log.warning("Стрим оборвался: %s", exc)
+            log.warning("Стрим оборвался (%s); чиню обычным запросом", exc)
+            return False, placeholder
 
         full = "".join(pieces).strip()
         if not full:
-            return False
+            return False, placeholder
         reply = parse_reply(full)
-        if self.settings.history_messages > 0:
-            await self.memory.add_message(
-                chat_id, user_id, "assistant", html_to_plain(reply.text) or "(пустой ответ)"
-            )
-            self._schedule_summary(chat_id)
-        chunks = split_html(reply.text) or ["Готово."]
+        await self._remember_reply(chat_id, user_id, reply)
         if placeholder is None:
-            # Всё пришло за один интервал: показываем как обычный ответ.
             await self._send_reply(chat_id, reply, reply_to)
-            return True
+            return True, None
+        await self._render_into_draft(bot, chat_id, user_id, placeholder, reply, reply_to)
+        return True, placeholder
+
+    async def _remember_reply(self, chat_id: int, user_id: int, reply: ParsedReply) -> None:
+        """Сохраняет ответ в историю (только когда память включена)."""
+        if self.settings.history_messages <= 0:
+            return
+        await self.memory.add_message(
+            chat_id, user_id, "assistant", html_to_plain(reply.text) or "(пустой ответ)"
+        )
+        self._schedule_summary(chat_id)
+
+    async def _render_into_draft(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user_id: int,
+        draft: Any,
+        reply: ParsedReply,
+        reply_to: Message | None,
+    ) -> None:
+        """Переписывает черновик итоговым текстом (с HTML, а при сбое — простым)."""
+        chunks = split_html(reply.text) or ["Готово."]
         if len(chunks) > 1:
-            # Длинный ответ: убираем черновик и шлём нормальными сообщениями.
             with suppress(TelegramAPIError):
-                await bot.delete_message(chat_id, int(placeholder.message_id))
+                await bot.delete_message(chat_id, int(draft.message_id))
             await self._send_reply(chat_id, reply, reply_to)
-            return True
+            return
+        text = chunks[0]
+        done = False
         with suppress(TelegramAPIError):
             await bot.edit_message_text(
                 chat_id=chat_id,
-                message_id=placeholder.message_id,
-                text=chunks[0],
+                message_id=draft.message_id,
+                text=text,
                 parse_mode=ParseMode.HTML,
             )
+            done = True
+        if not done:
+            with suppress(TelegramAPIError):
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=draft.message_id,
+                    text=(html_to_plain(text) or "Готово.")[:4000],
+                    parse_mode=None,
+                )
         if reply.reaction and reply_to is not None and reply_to.message_id:
             with suppress(TelegramAPIError):
                 await bot.set_message_reaction(
@@ -721,7 +761,6 @@ class BotApp:
                     message_id=reply_to.message_id,
                     reaction=[ReactionTypeEmoji(emoji=reply.reaction)],
                 )
-        return True
 
     async def _build_context(self, chat_id: int) -> list[dict[str, str]]:
         keep = self.settings.history_messages
