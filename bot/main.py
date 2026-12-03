@@ -95,8 +95,21 @@ async def heartbeat_loop(path: Path, stop: asyncio.Event) -> None:
             pass
 
 
+_REASONING_VARIANTS: list[tuple[str, dict[str, Any]]] = [
+    ("thinking off", {"thinking": {"type": "disabled"}}),
+    (
+        "thinking off + effort low",
+        {"thinking": {"type": "disabled"}, "reasoning_effort": "low"},
+    ),
+    ("effort=low", {"reasoning_effort": "low"}),
+    ("effort=minimal", {"reasoning_effort": "minimal"}),
+    ("effort=none", {"reasoning_effort": "none"}),
+    ("effort=off", {"reasoning_effort": "off"}),
+]
+
+
 async def log_ai_endpoint(settings: Settings) -> None:
-    """Показывает адрес/модель/ключ из окружения и проверяет доступ к модели."""
+    """Логирует настройки модели и проверяет ключ, адрес и варианты thinking."""
     base = settings.ai_base_url.rstrip("/")
     key = settings.ai_api_key
     if key == "auto-generated-stub-for-build":
@@ -106,10 +119,11 @@ async def log_ai_endpoint(settings: Settings) -> None:
     else:
         key_note = "не задан"
     log.info(
-        "Модель: %s | адрес: %s | ключ: %s",
+        "Модель: %s | адрес: %s | ключ: %s | ключей в пуле: %s",
         settings.ai_model or "(не задан)",
         base or "(не задан)",
         key_note,
+        len(settings.ai_api_keys),
     )
     if not base.startswith("http") or not key:
         log.warning(
@@ -117,61 +131,49 @@ async def log_ai_endpoint(settings: Settings) -> None:
         )
         return
 
-    ids: list[str] = []
+    headers = {"Authorization": "Bearer " + key}
     try:
         async with httpx.AsyncClient(
-            timeout=30.0,
-            follow_redirects=True,
-            headers={"Authorization": "Bearer " + key},
+            timeout=120.0, follow_redirects=True, headers=headers
         ) as client:
-            try:
-                resp = await client.get(base + "/models")
-            except httpx.HTTPError as exc:
-                log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
-                return
-            log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
-            if resp.status_code == 200:
-                ids = _model_ids(resp)
-                highlights = [
-                    m for m in ids if "deepseek" in m.lower() or "free" in m.lower()
-                ]
-                log.info(
-                    "Моделей доступно: %s. deepseek/free: %s",
-                    len(ids),
-                    ", ".join(highlights)[:600] or "(нет)",
-                )
-                if ids and settings.ai_model not in ids:
-                    log.warning(
-                        "Модели %s нет в списке — задайте LLM_MODEL из списка выше.",
-                        settings.ai_model,
-                    )
-            elif resp.status_code == 404:
-                log.warning(
-                    "По этому адресу нет OpenAI-совместимого API: обычно нужен .../v1."
-                )
-            elif resp.status_code in (401, 403):
-                log.warning("Ключ модели не принят (HTTP %s).", resp.status_code)
-            if ids and key and os.getenv("AI_SELFTEST") == "1":
-                variants = [
-                    ("thinking off", {"thinking": {"type": "disabled"}}),
-                    (
-                        "thinking off + effort low",
-                        {
-                            "thinking": {"type": "disabled"},
-                            "reasoning_effort": "low",
-                        },
-                    ),
-                    ("reasoning_effort=low", {"reasoning_effort": "low"}),
-                    ("reasoning_effort=minimal", {"reasoning_effort": "minimal"}),
-                    ("reasoning_effort=none", {"reasoning_effort": "none"}),
-                    ("reasoning_effort=off", {"reasoning_effort": "off"}),
-                ]
-                for label, extra in variants:
-                    await _probe_chat(
-                        client, base, settings.ai_model, extra, label
-                    )
+            # Пробы идут первыми: список моделей у роутера иногда отвечает долго,
+            # и тогда мы хотя бы увидим, какой параметр отключает «думание».
+            if os.getenv("AI_SELFTEST") == "1":
+                for label, extra in _REASONING_VARIANTS:
+                    await _probe_chat(client, base, settings.ai_model, extra, label)
+            await _check_models(client, base, settings.ai_model)
     except httpx.HTTPError as exc:
         log.warning("Проверка модели: %s", exc.__class__.__name__)
+
+
+async def _check_models(client: httpx.AsyncClient, base: str, model: str) -> list[str]:
+    """GET /models: подтверждает ключ и показывает доступные deepseek/free модели."""
+    try:
+        resp = await client.get(base + "/models")
+    except httpx.HTTPError as exc:
+        log.warning("Проверка %s/models: %s", base, exc.__class__.__name__)
+        return []
+    log.info("Проверка %s/models -> HTTP %s", base, resp.status_code)
+    if resp.status_code == 404:
+        log.warning(
+            "По этому адресу нет OpenAI-совместимого API: обычно нужен .../v1."
+        )
+        return []
+    if resp.status_code in (401, 403):
+        log.warning("Ключ модели не принят (HTTP %s).", resp.status_code)
+        return []
+    if resp.status_code != 200:
+        return []
+    ids = _model_ids(resp)
+    highlights = [m for m in ids if "deepseek" in m.lower() or "free" in m.lower()]
+    log.info(
+        "Моделей доступно: %s. deepseek/free: %s",
+        len(ids),
+        ", ".join(highlights)[:600] or "(нет)",
+    )
+    if ids and model not in ids:
+        log.warning("Модели %s нет в списке — задайте LLM_MODEL из списка выше.", model)
+    return ids
 
 
 def _model_ids(resp: httpx.Response) -> list[str]:
