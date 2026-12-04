@@ -629,7 +629,7 @@ def test_timeout_ladder_makes_three_attempts(tmp_path: Path) -> None:
                 text="привет",
                 reply_to=None,
             )
-            assert ai.timeouts == [60.0, 120.0, 180.0], ai.timeouts
+            assert ai.timeouts == [150.0, 240.0, 300.0], ai.timeouts
             assert any("Модель не ответила" in text for text, _ in bot.sent)
         finally:
             await app.aclose()

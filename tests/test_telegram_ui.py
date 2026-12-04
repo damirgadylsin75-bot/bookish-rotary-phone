@@ -220,3 +220,22 @@ def test_decode_prompt_forbids_latex() -> None:
     assert "LaTeX" in prompt
     assert "дословно" in prompt
     assert "[?]" in prompt
+
+def test_markdown_from_model_becomes_telegram_html() -> None:
+    from bot.telegram_ui import markdown_to_telegram
+
+    assert markdown_to_telegram("# Итог") == "<b>Итог</b>"
+    assert markdown_to_telegram("**важно** и *курсив*") == "<b>важно</b> и <i>курсив</i>"
+    assert markdown_to_telegram("- пункт") == "• пункт"
+    assert markdown_to_telegram("код `print(1)`") == "код <code>print(1)</code>"
+    assert (
+        markdown_to_telegram("[сайт](https://example.com)")
+        == '<a href="https://example.com">сайт</a>'
+    )
+
+
+def test_plain_text_is_not_touched_by_markdown_rule() -> None:
+    from bot.telegram_ui import markdown_to_telegram
+
+    plain = "обычный абзац без разметки, со словами и знаками препинания."
+    assert markdown_to_telegram(plain) == plain

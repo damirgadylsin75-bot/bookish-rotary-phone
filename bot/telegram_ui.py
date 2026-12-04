@@ -380,6 +380,7 @@ def parse_reply(raw: str) -> ParsedReply:
             cleaned = ""
 
     block: dict[str, Any] = blocks[-1] if blocks else {}
+    cleaned = markdown_to_telegram(cleaned)
     outside = sanitize_html(cleaned)
     inside = sanitize_html(str(block.get("text") or "")) if block.get("text") else ""
     if not inside and salvaged:
@@ -540,3 +541,37 @@ def latex_to_plain(text: str) -> str:
     out = out.replace("{", "").replace("}", "")
     out = out.replace("$", "").replace("^", "")
     return re.sub(r"[ \t]{2,}", " ", out)
+
+
+# --- Markdown от модели → разметка Telegram -------------------------------
+_MD_FENCE_RE = re.compile(r"```([A-Za-z0-9+#.-]*)\n(.*?)```", re.DOTALL)
+_MD_CODE_RE = re.compile(r"`([^`\n]+)`")
+_MD_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]*(.+?)[ \t]*$")
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.DOTALL)
+_MD_ITALIC_RE = re.compile(r"(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
+_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+_MD_BULLET_RE = re.compile(r"(?m)^[ \t]*[-*+][ \t]+")
+_MD_MARKER_RE = re.compile(
+    r"\*\*|^#{1,6}[ \t]|```|`[^`\n]+`|^[ \t]*[-*+][ \t]|\[[^\]\n]+\]\(https?://",
+    re.MULTILINE,
+)
+
+
+def markdown_to_telegram(text: str) -> str:
+    """Переводит markdown модели в теги Telegram. Работает только при явных маркерах."""
+    if not text or not _MD_MARKER_RE.search(text):
+        return text
+    out = text
+    out = _MD_FENCE_RE.sub(
+        lambda match: "<pre><code>" + html.escape(match.group(2).strip()) + "</code></pre>",
+        out,
+    )
+    out = _MD_CODE_RE.sub(lambda m: "<code>" + html.escape(m.group(1)) + "</code>", out)
+    out = _MD_HEADING_RE.sub(lambda m: "<b>" + m.group(1) + "</b>", out)
+    out = _MD_BOLD_RE.sub(lambda m: "<b>" + (m.group(1) or m.group(2)) + "</b>", out)
+    out = _MD_ITALIC_RE.sub(lambda m: "<i>" + m.group(1) + "</i>", out)
+    out = _MD_LINK_RE.sub(
+        lambda m: '<a href="' + m.group(2) + '">' + m.group(1) + "</a>", out
+    )
+    out = _MD_BULLET_RE.sub("• ", out)
+    return out

@@ -682,8 +682,14 @@ class BotApp:
             await self.memory.reset(chat_id)
             await self._edit_message(bot, message, "Память этого чата стёрта.", None)
         elif action == "prompt":
+            await self._edit_message(
+                bot, message, "Спрашиваю coarena / " + self.settings.coa_model + "…", None
+            )
+            probe = await self._probe_coa()
             source, length, digest, stamp = self._prompt_info()
             lines = [
+                probe,
+                "",
                 "Промпт: " + source,
                 str(length) + " символов, sha256 " + digest,
             ]
@@ -692,6 +698,46 @@ class BotApp:
             await self._edit_message(bot, message, "\n".join(lines), None)
         elif action == "noop":
             await self._edit_message(bot, message, "Ничего не менял.", None)
+
+    async def _probe_coa(self) -> str:
+        """Пробный запрос в coarena/Gemini: проверяет ключи и модель на ходу."""
+        if self.ai_coa is None or self.coa.size == 0:
+            return "coarena не настроена: ключей coa нет."
+        try:
+            lease = await self.coa.acquire()
+        except KeyPoolError:
+            return "Свободных ключей coa сейчас нет."
+        model = str(getattr(self.ai_coa, "model", self.settings.coa_model))
+        started = time.perf_counter()
+        try:
+            answer = await self.ai_coa.chat(
+                [{"role": "user", "content": "Ответь одним словом: работает"}],
+                temperature=0.0,
+                max_tokens=32,
+                api_key=lease.key,
+                extra={"reasoning_effort": "low"},
+                timeout=60.0,
+            )
+        except AIAuthError as exc:
+            self.coa.mark_failed(lease.key, str(exc))
+            return "coarena отклонила ключ: " + str(exc)
+        except AIError as exc:
+            return "coarena не ответила: " + str(exc)
+        finally:
+            self.coa.release(lease)
+        elapsed = time.perf_counter() - started
+        text = (answer or "").strip().replace("\n", " ")[:80] or "(пусто)"
+        return (
+            "coarena OK: "
+            + model
+            + ", ключ …"
+            + lease.key[-4:]
+            + ", "
+            + str(round(elapsed, 1))
+            + " с, ответ: «"
+            + text
+            + "»"
+        )
 
     async def _edit_message(self, bot: Bot, message: Any, text: str, markup: Any) -> None:
         if isinstance(message, Message):
@@ -839,7 +885,8 @@ class BotApp:
         last_error: AIError | None = None
         # Лестница таймаутов: два быстрых захода (вдруг провайдер просто
         # задумался) и один длинный, чтобы не мучить человека семь минут сразу.
-        timeouts = [60.0, 120.0, 180.0]
+        # Ответ с «думанием» идёт дольше: даём 150, 240 и 300 секунд.
+        timeouts = [150.0, 240.0, 300.0]
         async with typing_indicator(bot, chat_id):
             for label, client, pool, extra in attempts:
                 async with self._semaphore:
