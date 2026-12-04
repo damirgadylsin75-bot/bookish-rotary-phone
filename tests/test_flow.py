@@ -612,7 +612,7 @@ def test_timeout_ladder_makes_three_attempts(tmp_path: Path) -> None:
         await memory.open()
         ai = AlwaysTimeoutAI()
         app = BotApp(
-            _settings(tmp_path),
+            replace(_settings(tmp_path), ai_race=1),  # проверяем последовательную лестницу
             ai=ai,  # type: ignore[arg-type]
             memory=memory,
             keys=KeyPool(["k1", "k2", "k3", "k4"]),
@@ -631,6 +631,71 @@ def test_timeout_ladder_makes_three_attempts(tmp_path: Path) -> None:
             )
             assert ai.timeouts == [150.0, 240.0, 300.0], ai.timeouts
             assert any("Модель не ответила" in text for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+class SlowAI:
+    """Отвечает с задержкой; побеждает тот, кто быстрее."""
+
+    model = "deepseek/deepseek-v4.1-flash-1017-free"
+
+    def __init__(self, delays: dict[str, float]) -> None:
+        self.delays = delays
+        self.answered: list[str] = []
+        self.cancelled = 0
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        key = str(kwargs.get("api_key"))
+        wake = self.delays.get(key, 5.0)
+        try:
+            await asyncio.sleep(wake)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        self.answered.append(key)
+        return "быстрый ответ от " + key
+
+
+def test_race_returns_first_answer_and_cancels_others(tmp_path: Path) -> None:
+    """Гонка ключей: побеждает первый ответивший, остальные запросы глушатся."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "race.sqlite3")
+        await memory.open()
+        settings = replace(
+            _settings(tmp_path),
+            ai_race=3,
+            ai_race_delay=0.0,
+        )
+        ai = SlowAI({"k1": 0.05, "k2": 3.0, "k3": 3.0})
+        app = BotApp(
+            settings,
+            ai=ai,  # type: ignore[arg-type]
+            memory=memory,
+            keys=KeyPool(["k1", "k2", "k3"]),
+        )
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            started = asyncio.get_running_loop().time()
+            await app._process(
+                chat_id=21,
+                user_id=21,
+                username="u",
+                first_name="Имя",
+                text="привет",
+                reply_to=None,
+            )
+            elapsed = asyncio.get_running_loop().time() - started
+            assert elapsed < 2.0, "не ждём медленные ключи"
+            assert ai.answered == ["k1"]
+            assert ai.cancelled >= 1, "лишние запросы отменяются"
+            assert any("быстрый ответ" in text for text, _ in bot.sent)
+            assert app.keys.free == 3, "все ключи вернулись в пул"
         finally:
             await app.aclose()
             await memory.close()

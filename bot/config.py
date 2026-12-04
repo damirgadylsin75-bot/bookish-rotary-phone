@@ -145,6 +145,10 @@ class Settings:
     telegram_api_url: str = ""
     # Путь к файлу с системным промптом (если задан в SYSTEM_PROMPT_FILE).
     system_prompt_file: str = ""
+    # Сколько ключей одновременно спрашивают модель: кто ответил первым — того и ответ.
+    ai_race: int = 3
+    # Пауза между запусками (0 — все сразу).
+    ai_race_delay: float = 0.0
     # Показывать ответ по мере генерации (SSE) вместо ожидания целиком.
     ai_stream: bool = False
     # Показывать готовый текст «по кусочкам» — эффект печатания без риска обрыва.
@@ -252,6 +256,8 @@ class Settings:
             telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
             system_prompt_file=_env("SYSTEM_PROMPT_FILE"),
             # Стрим у роутера нестабилен и не быстрее: по умолчанию выключен.
+            ai_race=max(1, _env_int("AI_RACE", 3)),
+            ai_race_delay=max(0.0, _env_float("AI_RACE_DELAY", 0.0)),
             ai_stream=_env_bool("AI_STREAM", False),
             ai_typing=_env_bool("AI_TYPING", True),
             coa_api_keys=_env_keys("COA_API_KEYS"),

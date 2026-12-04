@@ -866,6 +866,96 @@ class BotApp:
             }
         return messages
 
+    async def _ask_race(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user_id: int,
+        context: list[dict[str, str]],
+        reply_to: Message | None,
+        deep: bool,
+        route: str,
+    ) -> str | None:
+        """Гонка ключей: несколько запросов сразу, побеждает первый ответивший.
+
+        Каждый ключ получает отдельный запрос, поэтому дневная квота ключей не
+        растёт: один ключ — один запрос, как и было. Лишние запросы глушим,
+        как только пришёл первый ответ.
+        """
+        pool = self.keys
+        client = self.ai
+        race = max(1, min(self.settings.ai_race, pool.size))
+        tasks: list[asyncio.Task[Any]] = []
+        leases: list[Any] = []
+        errors: list[AIError] = []
+        last_key = ""
+        timeout = float(self.settings.ai_timeout)
+        start = time.monotonic()
+
+        if pool.free == 0:
+            await self._send(
+                bot,
+                chat_id,
+                "Все ключи заняты, ты "
+                + str(pool.position())
+                + "-й в очереди. Ждать примерно "
+                + str(max(1, int(round(pool.eta_seconds(pool.position())))))
+                + " с.",
+            )
+
+        try:
+            for index in range(race):
+                lease = await pool.acquire(avoid=last_key or None)
+                last_key = lease.key
+                leases.append(lease)
+                tasks.append(
+                    asyncio.create_task(
+                        self._call_model(
+                            bot,
+                            chat_id,
+                            user_id,
+                            context,
+                            reply_to,
+                            lease.key,
+                            deep,
+                            client=client,
+                            timeout=timeout,
+                        )
+                    )
+                )
+                if self.settings.ai_race_delay > 0 and index + 1 < race:
+                    await asyncio.sleep(self.settings.ai_race_delay)
+
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    exc = task.exception()
+                    if exc is None:
+                        log.info(
+                            "Гонка ключей: ответ за %.1f c, глушу остальные",
+                            time.monotonic() - start,
+                        )
+                        return task.result()
+                    if isinstance(exc, AIAuthError):
+                        for lease in leases:
+                            pool.mark_failed(lease.key, str(exc))
+                    if isinstance(exc, AIError):
+                        errors.append(exc)
+                    else:
+                        raise exc
+            raise errors[-1] if errors else AIError("ни один ключ не ответил")
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for lease in leases:
+                pool.release(lease)
+
     async def _ask_model(
         self,
         bot: Bot,
@@ -877,6 +967,10 @@ class BotApp:
         route: str = "sk",
     ) -> str | None:
         """Запрос к модели: основная цепочка провайдеров и запасная."""
+        if not self.settings.ai_stream and self.settings.ai_race > 1 and self.keys.size > 1:
+            return await self._ask_race(
+                bot, chat_id, user_id, context, reply_to, deep, route
+            )
         # Текстовые запросы идут только через tokenrouter на sk-ключах.
         # coarena не подменяет текст: она живёт исключительно для фото.
         attempts: list[tuple[str, AIClient, KeyPool, dict[str, Any] | None]] = [
