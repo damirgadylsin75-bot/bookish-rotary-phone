@@ -377,23 +377,7 @@ async def run() -> None:
         settings.coa_base_url,
     )
 
-    ai_text_coa = AIClient(
-        api_key=settings.coa_api_keys[0] if settings.coa_api_keys else "",
-        base_url=settings.coa_base_url,
-        model=settings.coa_text_model,
-        timeout=settings.ai_timeout,
-        max_retries=1,
-        use_env_extra=False,
-    )
-    app = BotApp(
-        settings,
-        ai,
-        memory,
-        keys,
-        ai_coa=ai_coa,
-        coa_keys=coa_keys,
-        ai_text=ai_text_coa,
-    )
+    app = BotApp(settings, ai, memory, keys, ai_coa=ai_coa, coa_keys=coa_keys)
     log.info("Системный промпт при старте: %s символов (%s)", len(app._system_prompt()), app._prompt_source())
     app.bind(bot)
 

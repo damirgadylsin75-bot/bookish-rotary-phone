@@ -116,8 +116,6 @@ class Settings:
     coa_api_keys: tuple[str, ...]
     coa_base_url: str
     coa_model: str
-    # Текстовая модель на coarena (там же, где Gemini для расшифровки)
-    coa_text_model: str
     exclusive_user_ids: frozenset[int]
     ai_base_url: str
     ai_model: str
@@ -261,7 +259,6 @@ class Settings:
                 "COA_BASE_URL", "https://coarena.ai/api/v1"
             ).rstrip("/"),
             coa_model=_env("COA_MODEL", "gemini-3-8-flash"),
-            coa_text_model=_env("COA_TEXT_MODEL", "deepseek-v4-1-flash-1017"),
             exclusive_user_ids=_env_ids(
                 "EXCLUSIVE_USER_IDS", "EXCLUSIVE_USER_ID", default={5284716772}
             ),

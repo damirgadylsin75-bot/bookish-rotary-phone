@@ -524,20 +524,20 @@ class GoodBodyAI:
         return "ответ от coarena"
 
 
-def test_text_falls_back_to_coarena_when_tokenrouter_throttles(tmp_path: Path) -> None:
-    """Если tokenrouter режет запрос (429), бот отвечает через coarena."""
+def test_text_never_goes_to_coarena(tmp_path: Path) -> None:
+    """coarena — только для фото: при сбое tokenrouter текст не уходит в неё."""
 
     async def scenario() -> None:
-        memory = ChatMemory(tmp_path / "chain.sqlite3")
+        memory = ChatMemory(tmp_path / "nochain.sqlite3")
         await memory.open()
-        coa_text = GoodBodyAI()
+        coa_ai = GoodBodyAI()
         app = BotApp(
             _settings(tmp_path),
             ai=BrokenAI(),  # type: ignore[arg-type]
             memory=memory,
             keys=KeyPool(["sk-1"]),
-            coa_keys=KeyPool(["coa-1", "coa-2"]),
-            ai_text=coa_text,  # type: ignore[arg-type]
+            ai_coa=coa_ai,  # type: ignore[arg-type]
+            coa_keys=KeyPool(["coa-1"]),
         )
         bot = StreamingBot()
         app.bind(bot)  # type: ignore[arg-type]
@@ -551,13 +551,14 @@ def test_text_falls_back_to_coarena_when_tokenrouter_throttles(tmp_path: Path) -
                 text="привет",
                 reply_to=None,
             )
-            assert coa_text.calls == 1, "должен сработать запасной провайдер"
-            assert any("ответ от coarena" in text for text, _ in bot.sent)
+            assert coa_ai.calls == 0, "текст не должен уходить на coarena"
+            assert any("Модель не ответила" in text for text, _ in bot.sent)
         finally:
             await app.aclose()
             await memory.close()
 
     asyncio.run(scenario())
+
 
 def test_tokenrouter_is_primary_when_it_works(tmp_path: Path) -> None:
     """Основной провайдер — tokenrouter на sk-ключах, coarena только запас."""
@@ -565,7 +566,6 @@ def test_tokenrouter_is_primary_when_it_works(tmp_path: Path) -> None:
     async def scenario() -> None:
         memory = ChatMemory(tmp_path / "primary.sqlite3")
         await memory.open()
-        coa_text = GoodBodyAI()
         main_ai = GoodBodyAI()
         app = BotApp(
             _settings(tmp_path),
@@ -573,7 +573,6 @@ def test_tokenrouter_is_primary_when_it_works(tmp_path: Path) -> None:
             memory=memory,
             keys=KeyPool(["sk-1"]),
             coa_keys=KeyPool(["coa-1"]),
-            ai_text=coa_text,  # type: ignore[arg-type]
         )
         bot = StreamingBot()
         app.bind(bot)  # type: ignore[arg-type]
@@ -587,8 +586,7 @@ def test_tokenrouter_is_primary_when_it_works(tmp_path: Path) -> None:
                 text="привет",
                 reply_to=None,
             )
-            assert main_ai.calls == 1, "первым отвечает tokenrouter"
-            assert coa_text.calls == 0, "запас не должен трогаться"
+            assert main_ai.calls == 1, "отвечает tokenrouter"
         finally:
             await app.aclose()
             await memory.close()

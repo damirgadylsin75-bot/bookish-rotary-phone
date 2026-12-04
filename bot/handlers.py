@@ -132,16 +132,14 @@ class BotApp:
         keys: KeyPool,
         ai_coa: AIClient | None = None,
         coa_keys: KeyPool | None = None,
-        ai_text: AIClient | None = None,
     ) -> None:
         self.settings = settings
         self.ai = ai
         self.memory = memory
         self.keys = keys
+        # coarena — только расшифровка фото, текст идёт через tokenrouter.
         self.ai_coa = ai_coa
         self.coa = coa_keys or KeyPool([])
-        # Текстовые запросы: coarena (быстро, 32 ключа) и tokenrouter как запас.
-        self.ai_text = ai_text
         self.bot: Bot | None = None
         self.bot_id = 0
         self.bot_username = ""
@@ -831,16 +829,11 @@ class BotApp:
         route: str = "sk",
     ) -> str | None:
         """Запрос к модели: основная цепочка провайдеров и запасная."""
-        coa_extra = {"thinking": {"type": "disabled"}, "reasoning_effort": "low"}
-        attempts: list[tuple[str, AIClient, KeyPool, dict[str, Any] | None]] = []
-        # Основной провайдер — tokenrouter на sk-ключах, как настроено владельцем.
-        if route == "coa" and self.ai_coa is not None and self.coa.size > 0:
-            attempts.append(("coa/gemini", self.ai_coa, self.coa, {"reasoning_effort": "low"}))
-        else:
-            attempts.append(("tokenrouter", self.ai, self.keys, None))
-        # Запас: coarena, если tokenrouter отказал (429, таймаут, сеть).
-        if self.ai_text is not None and self.coa.size > 0:
-            attempts.append(("coa/deepseek", self.ai_text, self.coa, coa_extra))
+        # Текстовые запросы идут только через tokenrouter на sk-ключах.
+        # coarena не подменяет текст: она живёт исключительно для фото.
+        attempts: list[tuple[str, AIClient, KeyPool, dict[str, Any] | None]] = [
+            ("tokenrouter", self.ai, self.keys, None)
+        ]
         last_error: AIError | None = None
         async with typing_indicator(bot, chat_id):
             for label, client, pool, extra in attempts:
