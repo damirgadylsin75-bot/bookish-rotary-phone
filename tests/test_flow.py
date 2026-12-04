@@ -438,7 +438,7 @@ def test_deep_command_asks_model_to_think(tmp_path: Path) -> None:
 
             hint = FakeMessage(42, "/deep")
             await app.on_deep(hint)  # type: ignore[arg-type]
-            assert "Глубокий режим" in hint.replies[-1]
+            assert hint.replies[-1].startswith("/deep вопрос")
         finally:
             await app.aclose()
             await memory.close()

@@ -91,15 +91,15 @@ def test_admin_panel_only_for_owner(tmp_path: Path) -> None:
         try:
             stranger = FakeMessage(111, "/admin")
             await app.on_admin(stranger)  # type: ignore[arg-type]
-            assert "только администратору" in stranger.replies[-1]
+            assert "только для владельца бота" in stranger.replies[-1]
 
             owner = FakeMessage(OWNER, "/admin")
             await app.on_admin(owner)  # type: ignore[arg-type]
-            assert "Админ-панель" in owner.replies[-1]
+            assert owner.replies[-1].startswith("Панель.")
 
             blocked = FakeMessage(111, "/broadcast привет")
             await app.on_broadcast(blocked)  # type: ignore[arg-type]
-            assert "только администратору" in blocked.replies[-1]
+            assert "только для владельца бота" in blocked.replies[-1]
         finally:
             await app.aclose()
             await memory.close()
@@ -148,8 +148,8 @@ def test_broadcast_reaches_everyone(tmp_path: Path) -> None:
             msg = FakeMessage(OWNER, "/broadcast Всем привет")
             await app.on_broadcast(msg)  # type: ignore[arg-type]
             assert bot.sent == [(1, "Всем привет")]
-            assert "Отправлено: 1" in msg.replies[-1]
-            assert "не дошло: 1" in msg.replies[-1]
+            assert msg.replies[-1].startswith("Ушло 1")
+            assert "не дошло 1" in msg.replies[-1]
         finally:
             await app.aclose()
             await memory.close()
@@ -205,8 +205,8 @@ def test_admin_shows_both_pools(tmp_path: Path) -> None:
             msg = FakeMessage(OWNER, "/admin")
             await app.on_admin(msg)  # type: ignore[arg-type]
             text = msg.replies[-1]
-            assert "Пул текста (sk)" in text
-            assert "Пул расшифровки (coa)" in text
+            assert "Пул текста:" in text
+            assert "Пул расшифровки:" in text
             assert "ключей 1" in text
         finally:
             await app.aclose()
@@ -281,8 +281,8 @@ def test_exclusive_button_switches_route_without_showing_keys(tmp_path: Path) ->
         try:
             await app.on_callback(Callback(), bot)  # type: ignore[arg-type]
             joined = "\n".join(text for _cid, text in bot.sent)
-            assert "только для владельца" not in joined, joined
-            assert "Режим" in joined, joined
+            assert "не для тебя" not in joined, joined
+            assert "Режим расшифровки" in joined, joined
             assert "coa-1" not in joined and "sk-1" not in joined, "ключи не показываем"
             assert "Base URL" not in joined
             assert await memory.get_pref(EXCLUSIVE, "route") == "coa"
@@ -292,7 +292,7 @@ def test_exclusive_button_switches_route_without_showing_keys(tmp_path: Path) ->
 
             await app.on_callback(Stranger(), bot)  # type: ignore[arg-type]
             last = bot.sent[-1][1]
-            assert "только для владельца" in last
+            assert "не для тебя" in last
         finally:
             await app.aclose()
             await memory.close()

@@ -197,14 +197,10 @@ class BotApp:
     async def on_start(self, message: Message) -> None:
         name = html_lib.escape((message.from_user.first_name if message.from_user else "") or "друг")
         text = (
-            "Привет, <b>" + name + "</b>! Я ИИ-ассистент на модели <b>DeepSeek</b>.\n\n"
-            "Отвечаю на вопросы, пишу и объясняю код, помогаю с текстами и идеями.\n"
-            "Умею <b>кнопки</b>, цитаты, спойлеры и аккуратное форматирование — "
-            "попробуй кнопки ниже или просто напиши сообщение.\n\n"
+            "Привет, " + name + ". Пиши вопрос текстом или присылай фото: "
+            "разберу код, перепишу текст, объясню сложное.\n\n"
             + self._memory_line()
-            + "\n\n/help — что я умею\n"
-            "/memory — что я помню\n"
-            "/reset — очистить память"
+            + "\n\n/help — что умею. /memory — что помню. /reset — стереть память."
         )
         if message.from_user and message.from_user.id in self.settings.exclusive_user_ids:
             greeting, markup = self._exclusive_greeting(name)
@@ -215,39 +211,29 @@ class BotApp:
     def _memory_line(self) -> str:
         """Честная строка про память: зависит от HISTORY_MESSAGES."""
         if self.settings.history_messages > 0:
-            return "Память включена: я помню контекст беседы и важные детали."
-        return (
-            "Память выключена: отвечаю только на текущее сообщение, "
-            "прошлые реплики не учитываю."
-        )
+            return "Прошлые сообщения этого чата помню."
+        return "Прошлые сообщения не храню: отвечаю на то, что сказано сейчас."
 
     def _help_text(self) -> str:
         """Справка о возможностях — одна и та же для /help и для кнопки."""
         lines = [
-            "<b>Что я умею</b>",
-            "• отвечаю на вопросы и объясняю сложное простыми словами",
-            "• пишу и разбираю код — от скрипта до архитектуры",
-            "• сочиняю тексты, письма, посты и идеи",
-            "• понимаю фотографии: пришли картинку и подпись к ней",
-            "• оформляю ответы: жирный, код, цитаты, спойлеры, ссылки",
+            "Отвечаю на вопросы, разбираю код, пишу и правлю тексты. Фото тоже читаю: "
+            "пришли картинку, разберу что на ней.",
         ]
         if self.settings.history_messages > 0:
-            lines.append("• помню контекст беседы и детали о тебе")
+            lines.append("Помню, о чём говорили в этом чате.")
         else:
-            lines.append("• память выключена: каждое сообщение разбираю отдельно")
+            lines.append("Каждое сообщение разбираю отдельно, прошлые не подмешиваю.")
         lines.extend(
             [
                 "",
-                "<b>Команды</b>",
-                "/start — приветствие",
-                "/help — эта справка",
-                "/memory — что я помню об этом чате",
-                "/reset — очистить память",
-                "/ping — проверка связи",
-            "/deep вопрос — подумать подольше (1–2 минуты)",
-            "/decode — расшифровать фото тетради (ответом на фото)",
-                "",
-                "Просто напиши вопрос — и поехали 🙂",
+                "Команды:",
+                "/help — это сообщение",
+                "/decode — расшифровать фото тетради",
+                "/deep вопрос — подумать дольше, ответ подробнее",
+                "/memory — что помню",
+                "/reset — стереть память",
+                "/ping — проверить связь",
             ]
         )
         return "\n".join(lines)
@@ -256,47 +242,46 @@ class BotApp:
         await message.answer(self._help_text())
 
     async def on_reset(self, message: Message) -> None:
-        await message.answer("🧹 Очистить память этого чата? Напиши /reset ещё раз или /memory.")
+        await self.memory.reset(message.chat.id)
+        if self.settings.history_messages > 0:
+            await message.answer("Память этого чата стёрта.")
+        else:
+            await message.answer("Память выключена, стирать нечего.")
 
     async def on_memory(self, message: Message) -> None:
         overview = await self.memory.chat_overview(message.chat.id)
         summary = str(overview.get("summary") or "").strip()
         if summary:
             text = (
-                "🧠 <b>Что я помню об этом чате</b>\n\n"
+                "Что помню:\n\n"
                 + html_lib.escape(summary)
-                + "\n\nСообщений в истории: "
+                + "\n\nСообщений в памяти: "
                 + str(overview.get("messages", 0))
             )
         else:
-            text = (
-                "🧠 Память пока пуста — мы только начинаем.\n"
-                "Пообщаемся немного, и я начну запоминать важное."
-            )
+            text = "Пока ничего не запомнил."
         await message.answer(text)
 
     async def on_ping(self, message: Message) -> None:
         started = time.perf_counter()
-        sent = await message.answer("🏓")
+        sent = await message.answer("pong")
         latency = int((time.perf_counter() - started) * 1000)
         with suppress(TelegramAPIError):
-            await sent.edit_text("🏓 pong · " + str(latency) + " мс")
+            await sent.edit_text("pong · " + str(latency) + " мс")
 
     async def on_stats(self, message: Message) -> None:
         user_id = message.from_user.id if message.from_user else 0
         if not self.settings.admin_ids or user_id not in self.settings.admin_ids:
-            await message.answer("Команда доступна только администратору бота.")
+            await message.answer("Команда только для владельца бота.")
             return
         stats = await self.memory.stats()
         text = (
-            "<b>Статистика</b>\n"
-            "Версия: " + __version__ + "\n"
-            "Аптайм: " + human_uptime(time.time() - self._started_at) + "\n"
-            "Модель: <code>" + html_lib.escape(self.settings.ai_model) + "</code>\n"
-            "Чатов: " + str(stats["chats"]) + "\n"
-            "Пользователей: " + str(stats["users"]) + "\n"
-            "Сообщений в памяти: " + str(stats["messages"]) + "\n"
-            "Режим: " + self.settings.mode
+            "Версия " + __version__
+            + ", аптайм " + human_uptime(time.time() - self._started_at)
+            + ", модель " + html_lib.escape(self.settings.ai_model) + ".\n"
+            "Чатов " + str(stats["chats"])
+            + ", людей " + str(stats["users"])
+            + ", сообщений в памяти " + str(stats["messages"]) + ". Режим " + self.settings.mode + "."
         )
         await message.answer(text)
 
@@ -305,7 +290,7 @@ class BotApp:
         return bool(self.settings.admin_ids) and user_id in self.settings.admin_ids
 
     async def _deny_admin(self, message: Message) -> None:
-        await message.answer("Команда доступна только администратору бота.")
+        await message.answer("Команда только для владельца бота.")
 
     async def on_admin(self, message: Message) -> None:
         user_id = message.from_user.id if message.from_user else 0
@@ -314,26 +299,19 @@ class BotApp:
             return
         stats = await self.memory.stats()
         text = (
-            "<b>🛠 Админ-панель</b>\n\n"
+            "Панель.\n\n"
             "Модель: <code>" + html_lib.escape(self.settings.ai_model) + "</code>\n"
-            "Пул текста (sk): " + html_lib.escape(self.keys.describe()) + "\n"
-            "Пул расшифровки (coa): "
-            + html_lib.escape(self.coa.describe())
-            + "\n"
+            "Пул текста: " + html_lib.escape(self.keys.describe()) + "\n"
+            "Пул расшифровки: " + html_lib.escape(self.coa.describe()) + "\n"
             "Аптайм: " + human_uptime(time.time() - self._started_at) + "\n"
-            "Пользователей: " + str(stats["users"])
-            + " · чатов: " + str(stats["chats"])
-            + " · запросов: " + str(stats["requests"]) + "\n\n"
-            "<b>Что можно</b>\n"
-            "/users — кто запускал бота (юзернеймы и id)\n"
-            "/requests — последние запросы\n"
-            "/requests 40 — больше строк\n"
-            "/requests @ник — запросы конкретного человека\n"
-            "/requests 7851128174 — то же по id\n"
+            "Людей " + str(stats["users"])
+            + ", чатов " + str(stats["chats"])
+            + ", запросов " + str(stats["requests"]) + ".\n\n"
+            "/users — участники\n"
+            "/requests [N | @ник | id] — журнал запросов\n"
             "/find текст — поиск по журналу\n"
-            "/broadcast текст — сообщение всем участникам\n"
-            "/stats — цифры\n"
-            "/ping — задержка"
+            "/broadcast текст — рассылка всем\n"
+            "/stats — цифры, /ping — задержка"
         )
         await message.answer(text)
 
@@ -344,9 +322,9 @@ class BotApp:
             return
         users = await self.memory.all_users()
         if not users:
-            await message.answer("Пока никто не запускал бота.")
+            await message.answer("Бота ещё никто не запускал.")
             return
-        lines = ["<b>👥 Участники</b> — " + str(len(users))]
+        lines = ["Участники (" + str(len(users)) + "):"]
         for row in users[:60]:
             nick = (
                 ("@" + row["username"])
@@ -390,9 +368,9 @@ class BotApp:
             target = int(found)
         rows = await self.memory.recent_requests(limit, target)
         if not rows:
-            await message.answer("Журнал запросов пуст.")
+            await message.answer("Журнал пуст.")
             return
-        await self._send_chunks(message, self._format_requests(rows, "🗒 Последние запросы"))
+        await self._send_chunks(message, self._format_requests(rows, "Последние запросы"))
 
     async def on_find(self, message: Message) -> None:
         user_id = message.from_user.id if message.from_user else 0
@@ -401,14 +379,14 @@ class BotApp:
             return
         needle = (message.text or "").partition(" ")[2].strip()
         if not needle:
-            await message.answer("Как пользоваться: /find слово или фраза")
+            await message.answer("Формат: /find слово")
             return
         rows = await self.memory.search_requests(needle, 15)
         if not rows:
-            await message.answer("Ничего не нашёл по запросу «" + html_lib.escape(needle) + "».")
+            await message.answer("По «" + html_lib.escape(needle) + "» ничего нет.")
             return
         await self._send_chunks(
-            message, self._format_requests(rows, "🔍 Найдено по «" + needle + "»")
+            message, self._format_requests(rows, "Нашёл по «" + needle + "»")
         )
 
     async def on_broadcast(self, message: Message) -> None:
@@ -421,11 +399,11 @@ class BotApp:
             return
         payload = (message.text or "").partition(" ")[2].strip()
         if not payload:
-            await message.answer("Как пользоваться: /broadcast текст сообщения")
+            await message.answer("Формат: /broadcast текст")
             return
         users = await self.memory.all_users()
         if not users:
-            await message.answer("Некому отправлять: бота ещё никто не запускал.")
+            await message.answer("Рассылать некому: бота ещё никто не запускал.")
             return
         sent = 0
         failed = 0
@@ -437,16 +415,11 @@ class BotApp:
                 failed += 1
             await asyncio.sleep(0.05)
         await message.answer(
-            "📣 Отправлено: "
-            + str(sent)
-            + ", не дошло: "
-            + str(failed)
-            + " из "
-            + str(len(users))
+            "Ушло " + str(sent) + ", не дошло " + str(failed) + " из " + str(len(users)) + "."
         )
 
     async def _send_chunks(self, message: Message, text: str) -> None:
-        for chunk in split_html(text) or ["…"]:
+        for chunk in split_html(text) or ["Сообщение не отправилось."]:
             await message.answer(chunk)
 
     @staticmethod
@@ -473,13 +446,13 @@ class BotApp:
             return
         text = (message.text or "").strip()
         if text.startswith("/"):
-            await message.answer("Неизвестная команда. Посмотри /help 🙂")
+            await message.answer("Такой команды нет. Список команд: /help.")
             return
         if not self._is_addressed(message):
             return
         text = self._strip_mention(text)
         if not text:
-            await message.answer("Я здесь — напиши, чем помочь 🙂")
+            await message.answer("Напиши вопрос.")
             return
         # Каждый запрос живёт отдельной задачей: один медленный ответ не
         # задерживает остальных пользователей.
@@ -502,9 +475,8 @@ class BotApp:
         question = (message.text or "").partition(" ")[2].strip()
         if not question:
             await message.answer(
-                "🧠 <b>Глубокий режим</b>\n"
-                "Модель сначала подумает над задачей (1–2 минуты), зато ответ глубже.\n\n"
-                "Как пользоваться: <code>/deep твой вопрос</code>"
+                "/deep вопрос — модель подумает дольше и ответит подробнее. "
+                "Ждать минуту или две."
             )
             return
         self._spawn(
@@ -532,14 +504,14 @@ class BotApp:
             await self._send(
                 bot,
                 message.chat.id,
-                "🔒 Бот работает в закрытом режиме. Попроси владельца добавить тебя в ALLOWED_USER_IDS.",
+                "Бот закрыт. Попроси владельца добавить твой id в ALLOWED_USER_IDS.",
             )
             return
 
         target = self._pick_media(message)
         if target is None:
             await message.answer(
-                "Файл слишком большой для обработки. Пришли картинку до 8 МБ 🙂"
+                "Файл больше 8 МБ. Пришли картинку поменьше."
             )
             return
 
@@ -549,14 +521,14 @@ class BotApp:
             raw = buffer.getvalue()
         except (TelegramAPIError, OSError) as exc:
             log.warning("Не удалось скачать картинку: %s", exc)
-            await message.answer("Не смог скачать картинку из Telegram. Попробуй ещё раз.")
+            await message.answer("Не скачал картинку из Telegram. Отправь ещё раз.")
             return
         if not raw:
-            await message.answer("Файл пришёл пустым — попробуй отправить ещё раз.")
+            await message.answer("Файл пришёл пустым. Отправь снова.")
             return
 
         caption = (message.caption or "").strip()
-        text = caption or "Опиши, что на изображении. Если есть текст — перепиши его."
+        text = caption or "Опиши, что на картинке. Если есть текст, перепиши его."
         image = "data:" + _guess_mime(raw) + ";base64," + base64.b64encode(raw).decode()
         await self._process(
             chat_id=message.chat.id,
@@ -586,7 +558,7 @@ class BotApp:
         if not self._is_addressed(message):
             return
         await message.answer(
-            "Понимаю текст и фотографии 🙂 Пришли картинку или напиши словами."
+            "Читаю текст и фото. Голос, стикеры и видео не разбираю."
         )
 
     async def on_callback(self, call: CallbackQuery, bot: Bot) -> None:
@@ -623,9 +595,9 @@ class BotApp:
         chat_id = message.chat.id
         if action == "reset":
             await self.memory.reset(chat_id)
-            await self._edit_message(bot, message, "🧹 Готово: память этого чата очищена.", None)
+            await self._edit_message(bot, message, "Память этого чата стёрта.", None)
         elif action == "noop":
-            await self._edit_message(bot, message, "Ок, оставил всё как было.", None)
+            await self._edit_message(bot, message, "Ничего не менял.", None)
 
     async def _edit_message(self, bot: Bot, message: Any, text: str, markup: Any) -> None:
         if isinstance(message, Message):
@@ -657,12 +629,16 @@ class BotApp:
 
         wait = self.limiter.hit(user_id)
         if wait > 0:
-            await self._send(bot, chat_id, "⏳ Слишком часто. Подожди " + str(int(wait) + 1) + " с и повтори.")
+            await self._send(
+                bot,
+                chat_id,
+                "Слишком часто. Подожди " + str(int(wait) + 1) + " с.",
+            )
             return
 
         text = (text or "").strip()[:MAX_INPUT_CHARS]
         if not text:
-            await self._send(bot, chat_id, "Напиши сообщение текстом 🙂")
+            await self._send(bot, chat_id, "Сообщение пустое.")
             return
 
         await self._remember_user(user_id, username, first_name)
@@ -681,15 +657,15 @@ class BotApp:
             )
         except KeyPoolError as exc:
             log.error("Пул ключей пуст: %s", exc)
-            await self._send(bot, chat_id, "😔 Ключи API не настроены: LLM_API_KEYS пуст.")
+            await self._send(bot, chat_id, "Ключей API нет: LLM_API_KEYS пуст.")
             return
         except AIError as exc:
             log.warning("Ошибка модели (chat %s): %s", chat_id, exc)
-            await self._send(bot, chat_id, "😔 Модель не ответила. Попробуй ещё раз через минуту.")
+            await self._send(bot, chat_id, "Модель не ответила. Попробуй через минуту.")
             return
         except Exception:
             log.exception("Неожиданная ошибка при обращении к модели")
-            await self._send(bot, chat_id, "😔 Что-то пошло не так. Попробуй ещё раз.")
+            await self._send(bot, chat_id, "Сломалось на моей стороне. Попробуй ещё раз.")
             return
 
         if raw is None:
@@ -773,9 +749,9 @@ class BotApp:
                     await self._send(
                         bot,
                         chat_id,
-                        "⏳ Все ключи заняты — ты "
+                        "Все ключи заняты, ты "
                         + str(position)
-                        + "-й в очереди, ожидание ≈ "
+                        + "-й в очереди. Ждать примерно "
                         + str(max(1, int(round(eta))))
                         + " с.",
                     )
@@ -968,7 +944,7 @@ class BotApp:
         reply_to: Message | None,
     ) -> None:
         """Переписывает черновик итоговым текстом (с HTML, а при сбое — простым)."""
-        chunks = split_html(reply.text) or ["Готово."]
+        chunks = split_html(reply.text) or ["Пустой ответ от модели."]
         if len(chunks) > 1:
             with suppress(TelegramAPIError):
                 await bot.delete_message(chat_id, int(draft.message_id))
@@ -1124,8 +1100,7 @@ class BotApp:
             target = self._pick_media(message.reply_to_message)
         if target is None:
             await message.answer(
-                "Пришли фото тетради и подпиши его <code>/decode</code> "
-                "или ответь командой на уже отправленное фото."
+                "Пришли фото и подпиши /decode. Можно ответить /decode на уже отправленное фото."
             )
             return
 
@@ -1135,10 +1110,10 @@ class BotApp:
             raw = buffer.getvalue()
         except (TelegramAPIError, OSError) as exc:
             log.warning("Не удалось скачать фото для расшифровки: %s", exc)
-            await message.answer("Не смог скачать фото из Telegram. Попробуй ещё раз.")
+            await message.answer("Не скачал фото из Telegram. Попробуй снова.")
             return
         if not raw:
-            await message.answer("Фото пришло пустым — отправь ещё раз.")
+            await message.answer("Фото пустое. Отправь другое.")
             return
 
         image = "data:" + _guess_mime(raw) + ";base64," + base64.b64encode(raw).decode()
@@ -1152,7 +1127,7 @@ class BotApp:
         self._spawn(self._decode_job(message, bot, image))
 
     async def _decode_job(self, message: Message, bot: Bot, image: str) -> None:
-        status = await message.answer("🔍 Расшифровываю тетрадь…")
+        status = await message.answer("Читаю тетрадь…")
         user_id = int(getattr(message.from_user, "id", 0) or 0)
         try:
             text = await self._decode_call(image, user_id)
@@ -1160,19 +1135,17 @@ class BotApp:
             log.exception("Расшифровка упала с ошибкой")
             with suppress(TelegramAPIError):
                 await bot.delete_message(message.chat.id, status.message_id)
-            await message.answer(
-                "😔 Расшифровка сорвалась из-за внутренней ошибки — уже смотрю логи."
-            )
+            await message.answer("Расшифровка сломалась. Смотрю логи.")
             return
         with suppress(TelegramAPIError):
             await bot.delete_message(message.chat.id, status.message_id)
         if not text:
             await message.answer(
-                "Не получилось расшифровать. Попробуй фото почётче, без бликов и с ровным светом."
+                "Не получилось прочитать. Нужно фото почётче, без бликов."
             )
             return
         parts = [text[i : i + 3500] for i in range(0, len(text), 3500)] or ["(пусто)"]
-        await message.answer("📄 <b>Расшифровка</b>", parse_mode=ParseMode.HTML)
+        await message.answer("Расшифровка:")
         for part in parts:
             await message.answer(part, parse_mode=None)
 
@@ -1231,21 +1204,20 @@ class BotApp:
 
     def _exclusive_greeting(self, name: str) -> tuple[str, Any]:
         text = (
-            "Привет, <b>" + name + "</b>! У тебя личный доступ 🙂\n\n"
-            "<b>Что будем делать сегодня?</b>\n"
-            "Выбери вариант — выдам ключ под задачу."
+            "Привет, " + name + ". Что будем делать сегодня?\n\n"
+            "Выбери кнопкой, дальше просто пиши."
         )
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="1. Текстовые задачи, сайты, презентации",
+                        text="Текстовые задачи, сайты, презентации",
                         callback_data="x:sk",
                     )
                 ],
                 [
                     InlineKeyboardButton(
-                        text="2. Расшифровка тетрадей", callback_data="x:coa"
+                        text="Расшифровка тетрадей", callback_data="x:coa"
                     )
                 ],
             ]
@@ -1264,7 +1236,7 @@ class BotApp:
         if not (user_id in self.settings.exclusive_user_ids or self._is_admin(user_id)):
             with suppress(TelegramAPIError):
                 await bot.send_message(
-                    message.chat.id, "Эта панель только для владельца доступа."
+                    message.chat.id, "Эти кнопки не для тебя."
                 )
             return
 
@@ -1272,18 +1244,9 @@ class BotApp:
         await self.memory.set_pref(user_id, "route", route)
 
         if route == "coa":
-            text = (
-                "📄 <b>Режим: расшифровка и картинки</b>\n"
-                "Запросы идут через Gemini 3.8: присылай фото тетради "
-                "(можно с подписью <code>/decode</code>) — верну текст.\n\n"
-                "Ключ выдаётся на один запрос и никому не показывается."
-            )
+            text = "Режим расшифровки. Присылай фото тетради, верну текст."
         else:
-            text = (
-                "💬 <b>Режим: текстовые задачи, сайты, презентации</b>\n"
-                "Пиши запрос — отвечу. Картинки тоже пойму.\n\n"
-                "Ключ выдаётся на один запрос и никому не показывается."
-            )
+            text = "Обычный режим. Пиши запрос."
         log.info("Аккаунт %s переключён на пул %s", user_id, route)
         await bot.send_message(message.chat.id, text, parse_mode=ParseMode.HTML)
 
