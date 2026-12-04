@@ -594,7 +594,7 @@ class BotApp:
             return
         # Навигационные кнопки — мгновенный текст, без запроса к модели.
         if data.startswith("x:"):
-            await self._switch_route(bot, message, data[2:])
+            await self._switch_route(bot, message, call.from_user.id, data[2:])
             return
         if data.lower() in STATIC_CALLBACKS:
             await self._edit_message(bot, message, self._help_text(), None)
@@ -1234,10 +1234,15 @@ class BotApp:
         )
         return text, markup
 
-    async def _switch_route(self, bot: Bot, message: Any, pool_name: str) -> None:
-        """Кнопка выбора: какой пул ключей обслуживает запросы этого человека."""
-        user = getattr(message, "from_user", None)
-        user_id = int(getattr(user, "id", 0) or 0)
+    async def _switch_route(
+        self, bot: Bot, message: Any, user_id: int, pool_name: str
+    ) -> None:
+        """Кнопка выбора: какой пул ключей обслуживает запросы этого человека.
+
+        user_id передаём из callback_query.from_user: у message.from_user в
+        callback-обновлении лежит сам бот, а не нажавший человек.
+        """
+        user_id = int(user_id or 0)
         if not (user_id in self.settings.exclusive_user_ids or self._is_admin(user_id)):
             with suppress(TelegramAPIError):
                 await bot.send_message(

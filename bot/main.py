@@ -352,6 +352,11 @@ async def run() -> None:
         timeout=settings.ai_timeout,
         max_retries=settings.ai_max_retries,
     )
+    log.info(
+        "Эксклюзивные аккаунты: %s | админы: %s",
+        sorted(settings.exclusive_user_ids) or "нет",
+        sorted(settings.admin_ids) or "нет",
+    )
     keys = KeyPool(list(settings.ai_api_keys) or [settings.ai_api_key])
     log.info("Пул ключей модели: %s", keys.describe())
 

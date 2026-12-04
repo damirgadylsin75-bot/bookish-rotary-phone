@@ -267,19 +267,32 @@ def test_exclusive_button_switches_route_without_showing_keys(tmp_path: Path) ->
         bot = FakeBot()
         app.bind(bot)  # type: ignore[arg-type]
         app.configure(123, "bot")
+
+        # в callback-обновлении message.from_user — это сам бот, а не человек
+        class Callback:
+            chat = type("Chat", (), {"id": EXCLUSIVE})()
+            from_user = FakeUser(EXCLUSIVE)
+            message = FakeMessage(123, "")
+            data = "x:coa"
+
+            async def answer(self, *args: Any, **kwargs: Any) -> bool:
+                return True
+
         try:
-            class Callback:
-                chat = type("Chat", (), {"id": EXCLUSIVE})()
-                from_user = FakeUser(EXCLUSIVE)
-
-            await app._switch_route(bot, Callback(), "coa")  # type: ignore[arg-type]
-            await app._switch_route(bot, Callback(), "sk")  # type: ignore[arg-type]
-
+            await app.on_callback(Callback(), bot)  # type: ignore[arg-type]
             joined = "\n".join(text for _cid, text in bot.sent)
+            assert "только для владельца" not in joined, joined
+            assert "Режим" in joined, joined
             assert "coa-1" not in joined and "sk-1" not in joined, "ключи не показываем"
             assert "Base URL" not in joined
-            assert "Режим" in joined
-            assert await memory.get_pref(EXCLUSIVE, "route") == "sk"
+            assert await memory.get_pref(EXCLUSIVE, "route") == "coa"
+
+            class Stranger(Callback):
+                from_user = FakeUser(111)
+
+            await app.on_callback(Stranger(), bot)  # type: ignore[arg-type]
+            last = bot.sent[-1][1]
+            assert "только для владельца" in last
         finally:
             await app.aclose()
             await memory.close()
