@@ -75,9 +75,12 @@ def _guess_mime(raw: bytes) -> str:
 
 
 def _is_retryable(exc: AIError) -> bool:
-    """Сбой, при котором стоит попробовать другой ключ."""
-    text = str(exc).lower()
-    return "не ответила" in text or "сеть:" in text or "таймаут" in text
+    """Сбой, при котором стоит попробовать другой ключ.
+
+    Таймаут сюда не входит: при длинном промпте ответ идёт минутами, и второй
+    заход только удвоит ожидание. Повторяем лишь сетевые сбои.
+    """
+    return "сеть:" in str(exc).lower()
 
 
 @asynccontextmanager
@@ -140,13 +143,14 @@ class BotApp:
         self.bot_id = 0
         self.bot_username = ""
         # Промпт живёт в файле на сервере: правится без пересборки.
-        self._prompt_paths = []
+        # Явно заданный путь — единственный источник; иначе ищем по умолчанию.
         if settings.system_prompt_file:
-            self._prompt_paths.append(Path(settings.system_prompt_file))
-        self._prompt_paths += [
-            settings.data_dir / DEFAULT_PROMPT_FILE,
-            BASE_DIR / DEFAULT_PROMPT_FILE,
-        ]
+            self._prompt_paths = [Path(settings.system_prompt_file)]
+        else:
+            self._prompt_paths = [
+                settings.data_dir / DEFAULT_PROMPT_FILE,
+                BASE_DIR / DEFAULT_PROMPT_FILE,
+            ]
         self._prompt_cache: tuple[str, float] = ("", -1.0)
         self.limiter = RateLimiter(settings.rate_limit_per_min, 60.0)
         self._semaphore = asyncio.Semaphore(settings.max_concurrency)

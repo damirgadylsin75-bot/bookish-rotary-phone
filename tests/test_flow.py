@@ -58,6 +58,8 @@ def _settings(tmp_path: Path) -> Settings:
         rate_limit_per_min=100,
         history_messages=10,
         ai_stream=False,  # стрим проверяем отдельно, здесь нужен обычный путь
+        # тесты не должны подхватывать боевой systemprompt.txt из репозитория
+        system_prompt_file=str(tmp_path / "нет-промпта.txt"),
     )
 
 
@@ -331,12 +333,12 @@ class FlakyAI:
     async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
         self.keys.append(str(kwargs.get("api_key")))
         if len(self.keys) == 1:
-            raise AIError("модель не ответила за 180 с. Попробуй ещё раз")
+            raise AIError("сеть: ReadTimeout")
         return "ответ со второго ключа"
 
 
-def test_timeout_retries_with_another_key(tmp_path: Path) -> None:
-    """Зависший запрос повторяется другим ключом, а не падает с ошибкой."""
+def test_network_error_retries_with_another_key(tmp_path: Path) -> None:
+    """Сетевой сбой повторяется другим ключом; таймаут — нет."""
 
     async def scenario() -> None:
         memory = ChatMemory(tmp_path / "retry.sqlite3")
