@@ -28,11 +28,16 @@ from aiogram.types import (
 )
 
 from . import __version__
-from .config import Settings
+from .config import BASE_DIR, Settings
 from .deepseek import AIAuthError, AIClient, AIError
 from .keypool import KeyPool, KeyPoolError
 from .memory import ChatMemory
-from .prompts import build_summary_prompt, build_system_prompt, memory_header
+from .prompts import (
+    DEFAULT_PROMPT_FILE,
+    build_summary_prompt,
+    load_system_prompt,
+    memory_header,
+)
 from .ratelimit import RateLimiter
 from .telegram_ui import (
     ParsedReply,
@@ -132,7 +137,12 @@ class BotApp:
         self.bot: Bot | None = None
         self.bot_id = 0
         self.bot_username = ""
-        self.system_prompt = build_system_prompt(settings.bot_name)
+        # Промпт живёт в файле на сервере: правится без пересборки.
+        self._prompt_paths = [
+            settings.data_dir / DEFAULT_PROMPT_FILE,
+            BASE_DIR / DEFAULT_PROMPT_FILE,
+        ]
+        self._prompt_cache: tuple[str, float] = ("", -1.0)
         self.limiter = RateLimiter(settings.rate_limit_per_min, 60.0)
         self._semaphore = asyncio.Semaphore(settings.max_concurrency)
         self._summarizing: set[int] = set()
@@ -173,6 +183,28 @@ class BotApp:
 
         task.add_done_callback(_done)
 
+    def _system_prompt(self) -> str:
+        """Промпт из systemprompt.txt как есть; правка файла подхватывается сама."""
+        for path in self._prompt_paths:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            stamp = stat.st_mtime
+            cached_text, cached_stamp = self._prompt_cache
+            if cached_stamp == stamp and cached_text:
+                return cached_text
+            prompt, source = load_system_prompt(path, fallback_name=self.settings.bot_name)
+            if source != "встроенный":
+                self._prompt_cache = (prompt, stamp)
+                log.info("Системный промпт: %s (%s символов)", source, len(prompt))
+                return prompt
+        prompt, source = load_system_prompt(
+            *self._prompt_paths, fallback_name=self.settings.bot_name
+        )
+        self._prompt_cache = (prompt, -1.0)
+        return prompt
+
     def _build_router(self) -> Router:
         router = Router(name="main")
         router.message.register(self.on_start, CommandStart())
@@ -203,11 +235,28 @@ class BotApp:
             + self._memory_line()
             + "\n\n/help — что умею. /memory — что помню. /reset — стереть память."
         )
+        is_admin = bool(message.from_user and self._is_admin(message.from_user.id))
         if message.from_user and message.from_user.id in self.settings.exclusive_user_ids:
             greeting, markup = self._exclusive_greeting(name)
+            if is_admin:
+                markup = self._with_prompt_button(markup)
             await message.answer(greeting, reply_markup=markup)
             return
+        if is_admin:
+            await message.answer(
+                text, reply_markup=self._with_prompt_button(InlineKeyboardMarkup(inline_keyboard=[]))
+            )
+            return
         await message.answer(text)
+
+    def _prompt_button(self) -> Any:
+        """Кнопка 🔓: показать системный промпт из файла. Только для админа."""
+        return InlineKeyboardButton(text="🔓", callback_data="sys:prompt")
+
+    def _with_prompt_button(self, markup: Any) -> Any:
+        rows = list(getattr(markup, "inline_keyboard", []) or [])
+        rows.append([self._prompt_button()])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _memory_line(self) -> str:
         """Честная строка про память: зависит от HISTORY_MESSAGES."""
@@ -597,6 +646,25 @@ class BotApp:
         if action == "reset":
             await self.memory.reset(chat_id)
             await self._edit_message(bot, message, "Память этого чата стёрта.", None)
+        elif action == "prompt":
+            prompt, source = load_system_prompt(
+                *self._prompt_paths, fallback_name=self.settings.bot_name
+            )
+            await self._edit_message(
+                bot,
+                message,
+                "Системный промпт: "
+                + source
+                + ", "
+                + str(len(prompt))
+                + " символов.",
+                None,
+            )
+            for start in range(0, len(prompt), 3500):
+                with suppress(TelegramAPIError):
+                    await bot.send_message(
+                        chat_id, prompt[start : start + 3500], parse_mode=None
+                    )
         elif action == "noop":
             await self._edit_message(bot, message, "Ничего не менял.", None)
 
@@ -699,7 +767,7 @@ class BotApp:
         """Контекст запроса: без памяти — только промпт и текущее сообщение."""
         if self.settings.history_messages <= 0:
             messages: list[dict[str, Any]] = [
-                {"role": "system", "content": self.system_prompt},
+                {"role": "system", "content": self._system_prompt()},
             ]
             if image:
                 messages.append(
@@ -981,7 +1049,9 @@ class BotApp:
         keep = self.settings.history_messages
         history = await self.memory.recent(chat_id, max(1, keep))
         summary = await self.memory.summary(chat_id) if keep > 0 else ""
-        messages: list[dict[str, str]] = [{"role": "system", "content": self.system_prompt}]
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": self._system_prompt()}
+        ]
         if summary:
             messages.append({"role": "system", "content": memory_header(summary)})
         messages.extend(history)

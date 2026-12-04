@@ -305,3 +305,54 @@ def test_client_exposes_model_name() -> None:
     client = AIClient(api_key="k", base_url="https://x/v1", model="gemini-3-8-flash")
     assert client.model == "gemini-3-8-flash", "лог расшифровки берёт client.model"
     asyncio.run(client.close())
+
+def test_admin_start_has_unlock_button(tmp_path: Path) -> None:
+    """В приветствии админа есть кнопка 🔓 с системным промптом."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "admin5.sqlite3")
+        await memory.open()
+        app = BotApp(_settings(tmp_path), ai=FakeAI(), memory=memory, keys=KeyPool(["k"]))
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            class StartMessage(FakeMessage):
+                chat = type("Chat", (), {"id": OWNER, "type": "private"})()
+
+            msg = StartMessage(OWNER, "/start")
+            markups: list[Any] = []
+
+            async def answer(text: str, **kwargs: Any) -> bool:
+                msg.replies.append(text)
+                markups.append(kwargs.get("reply_markup"))
+                return True
+
+            msg.answer = answer  # type: ignore[assignment]
+            await app.on_start(msg)  # type: ignore[arg-type]
+            keyboard = markups[-1].inline_keyboard
+            assert any(btn.callback_data == "sys:prompt" for row in keyboard for btn in row)
+            assert any(btn.text == "🔓" for row in keyboard for btn in row)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_system_prompt_comes_from_file_verbatim(tmp_path: Path) -> None:
+    """systemprompt.txt подхватывается как есть, без подстановок."""
+    from bot.prompts import load_system_prompt
+
+    prompt_file = tmp_path / "systemprompt.txt"
+    body = "Ты отвечаешь коротко.\nНикаких %BOT_NAME% и добавок."
+    prompt_file.write_text(body, encoding="utf-8")
+
+    prompt, source = load_system_prompt(prompt_file, fallback_name="Тест")
+    assert prompt == body, "текст берётся 1 в 1"
+    assert "%BOT_NAME%" in prompt, "подстановок нет"
+    assert source == str(prompt_file)
+
+    missing, source2 = load_system_prompt(tmp_path / "нет.txt", fallback_name="Тест")
+    assert source2 == "встроенный"
+    assert "«Тест»" in missing

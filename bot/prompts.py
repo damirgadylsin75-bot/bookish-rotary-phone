@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 # %BOT_NAME% подставляется при старте (см. build_system_prompt).
 _SYSTEM_TEMPLATE = """Ты — «%BOT_NAME%», универсальный ИИ-ассистент в Telegram.
 
@@ -82,3 +84,25 @@ def memory_header(summary: str) -> str:
         "Память о предыдущих беседах в этом чате (используй, если уместно; "
         "не пересказывай её пользователю без просьбы):\n" + summary.strip()
     )
+
+DEFAULT_PROMPT_FILE = "systemprompt.txt"
+
+
+def load_system_prompt(
+    *paths: Path, fallback_name: str = "Ассистент"
+) -> tuple[str, str]:
+    """Системный промпт: сначала файл, встроенный — если файла нет.
+
+    Текст файла берётся как есть, без подстановок и дописок. Возвращает
+    пару (промпт, источник): источник — путь к файлу или слово «встроенный».
+    """
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if text.strip():
+            return text.rstrip(), str(path)
+    return build_system_prompt(fallback_name), "встроенный"
