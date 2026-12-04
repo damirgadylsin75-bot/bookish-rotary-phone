@@ -197,7 +197,7 @@ class BotApp:
             "/memory — что я помню\n"
             "/reset — очистить память"
         )
-        if message.from_user and message.from_user.id == self.settings.exclusive_user_id:
+        if message.from_user and message.from_user.id in self.settings.exclusive_user_ids:
             greeting, markup = self._exclusive_greeting(name)
             await message.answer(greeting, reply_markup=markup)
             return
@@ -1132,7 +1132,7 @@ class BotApp:
 
     async def _decode_call(self, image: str, user_id: int = 0) -> str:
         """Пробует coarena/Gemini, при сбое — deepseek. Пустая строка = не вышло."""
-        exclusive = bool(user_id) and user_id == self.settings.exclusive_user_id
+        exclusive = bool(user_id) and user_id in self.settings.exclusive_user_ids
         attempts: list[tuple[str, AIClient | None, KeyPool]] = []
         if self.ai_coa is not None:
             label = "coa/gemini low" if exclusive else "coa/gemini"
@@ -1209,8 +1209,8 @@ class BotApp:
     async def _send_exclusive_key(self, bot: Bot, message: Any, pool_name: str) -> None:
         user = getattr(message, "from_user", None)
         user_id = int(getattr(user, "id", 0) or 0)
-        exclusive = self.settings.exclusive_user_id
-        if not (user_id == exclusive or self._is_admin(user_id)):
+        exclusives = self.settings.exclusive_user_ids
+        if not (user_id in exclusives or self._is_admin(user_id)):
             with suppress(TelegramAPIError):
                 await bot.send_message(message.chat.id, "Эта панель только для владельца доступа.")
             return

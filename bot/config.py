@@ -83,12 +83,15 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _env_ids(name: str) -> frozenset[int]:
+def _env_ids(name: str, *aliases: str, default: set[int] | None = None) -> frozenset[int]:
+    """ID из переменной: через запятую, точку с запятой или пробел."""
     ids: set[int] = set()
-    for chunk in _env(name).replace(";", ",").split(","):
-        chunk = chunk.strip()
+    raw = _env_first(name, *aliases) if aliases else _env(name)
+    for chunk in raw.replace(";", " ").replace(",", " ").split():
         if chunk.isdigit():
             ids.add(int(chunk))
+    if not ids and default:
+        return frozenset(default)
     return frozenset(ids)
 
 
@@ -113,7 +116,7 @@ class Settings:
     coa_api_keys: tuple[str, ...]
     coa_base_url: str
     coa_model: str
-    exclusive_user_id: int
+    exclusive_user_ids: frozenset[int]
     ai_base_url: str
     ai_model: str
     data_dir: Path
@@ -253,7 +256,9 @@ class Settings:
                 "COA_BASE_URL", "https://coarena.ai/api/v1"
             ).rstrip("/"),
             coa_model=_env("COA_MODEL", "gemini-3-8-flash"),
-            exclusive_user_id=_env_int("EXCLUSIVE_USER_ID", 5284716772),
+            exclusive_user_ids=_env_ids(
+                "EXCLUSIVE_USER_IDS", "EXCLUSIVE_USER_ID", default={5284716772}
+            ),
         )
 
     def validate(self) -> list[str]:

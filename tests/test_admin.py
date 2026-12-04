@@ -221,7 +221,9 @@ def test_exclusive_decode_uses_only_coa_with_low_reasoning(tmp_path: Path) -> No
         await memory.open()
         coa_ai = CapturingAI()
         sk_ai = CapturingAI()
-        settings = replace(_settings(tmp_path), exclusive_user_id=EXCLUSIVE)
+        settings = replace(
+            _settings(tmp_path), exclusive_user_ids=frozenset({EXCLUSIVE})
+        )
         app = BotApp(
             settings,
             ai=sk_ai,  # type: ignore[arg-type]
