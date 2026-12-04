@@ -378,6 +378,7 @@ async def run() -> None:
     )
 
     app = BotApp(settings, ai, memory, keys, ai_coa=ai_coa, coa_keys=coa_keys)
+    log.info("Системный промпт при старте: %s символов (%s)", len(app._system_prompt()), app._prompt_source())
     app.bind(bot)
 
     try:

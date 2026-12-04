@@ -187,6 +187,13 @@ class BotApp:
 
         task.add_done_callback(_done)
 
+    def _prompt_source(self) -> str:
+        """Откуда взят промпт — путь к файлу или «встроенный»."""
+        _, source = load_system_prompt(
+            *self._prompt_paths, fallback_name=self.settings.bot_name
+        )
+        return source
+
     def _system_prompt(self) -> str:
         """Промпт из systemprompt.txt как есть; правка файла подхватывается сама."""
         for path in self._prompt_paths:

@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot ./bot
 COPY main.py ./
+COPY systemprompt.txt ./
 COPY pyproject.toml ./
 
 # Непривилегированный пользователь + каталог для SQLite
