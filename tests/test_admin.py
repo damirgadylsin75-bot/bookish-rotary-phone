@@ -298,3 +298,10 @@ def test_exclusive_button_switches_route_without_showing_keys(tmp_path: Path) ->
             await memory.close()
 
     asyncio.run(scenario())
+
+def test_client_exposes_model_name() -> None:
+    from bot.deepseek import AIClient
+
+    client = AIClient(api_key="k", base_url="https://x/v1", model="gemini-3-8-flash")
+    assert client.model == "gemini-3-8-flash", "лог расшифровки берёт client.model"
+    asyncio.run(client.close())

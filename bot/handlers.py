@@ -161,7 +161,16 @@ class BotApp:
         """Запускает обработку в отдельной задаче (конкурентные пользователи)."""
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _done(finished: asyncio.Task[Any]) -> None:
+            self._tasks.discard(finished)
+            if finished.cancelled():
+                return
+            error = finished.exception()
+            if error is not None:
+                log.error("Фоновая задача упала: %s", error)
+
+        task.add_done_callback(_done)
 
     def _build_router(self) -> Router:
         router = Router(name="main")
@@ -1145,7 +1154,16 @@ class BotApp:
     async def _decode_job(self, message: Message, bot: Bot, image: str) -> None:
         status = await message.answer("🔍 Расшифровываю тетрадь…")
         user_id = int(getattr(message.from_user, "id", 0) or 0)
-        text = await self._decode_call(image, user_id)
+        try:
+            text = await self._decode_call(image, user_id)
+        except Exception:
+            log.exception("Расшифровка упала с ошибкой")
+            with suppress(TelegramAPIError):
+                await bot.delete_message(message.chat.id, status.message_id)
+            await message.answer(
+                "😔 Расшифровка сорвалась из-за внутренней ошибки — уже смотрю логи."
+            )
+            return
         with suppress(TelegramAPIError):
             await bot.delete_message(message.chat.id, status.message_id)
         if not text:

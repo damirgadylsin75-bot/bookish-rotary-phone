@@ -131,6 +131,11 @@ class AIClient:
             follow_redirects=True,
         )
 
+    @property
+    def model(self) -> str:
+        """Имя модели — для логов и сообщений об ошибках."""
+        return self._model
+
     async def close(self) -> None:
         await self._client.aclose()
 
