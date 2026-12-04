@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import html as html_lib
 import logging
 import time
@@ -193,6 +194,22 @@ class BotApp:
             *self._prompt_paths, fallback_name=self.settings.bot_name
         )
         return source
+
+    def _prompt_info(self) -> tuple[str, int, str, str]:
+        """Паспорт промпта: путь, длина, отпечаток и время правки. Без текста."""
+        prompt, source = load_system_prompt(
+            *self._prompt_paths, fallback_name=self.settings.bot_name
+        )
+        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
+        stamp = ""
+        if source != "встроенный":
+            try:
+                stamp = time.strftime(
+                    "%d.%m %H:%M UTC", time.gmtime(Path(source).stat().st_mtime)
+                )
+            except OSError:
+                stamp = ""
+        return source, len(prompt), digest, stamp
 
     def _system_prompt(self) -> str:
         """Промпт из systemprompt.txt как есть; правка файла подхватывается сама."""
@@ -658,24 +675,14 @@ class BotApp:
             await self.memory.reset(chat_id)
             await self._edit_message(bot, message, "Память этого чата стёрта.", None)
         elif action == "prompt":
-            prompt, source = load_system_prompt(
-                *self._prompt_paths, fallback_name=self.settings.bot_name
-            )
-            await self._edit_message(
-                bot,
-                message,
-                "Системный промпт: "
-                + source
-                + ", "
-                + str(len(prompt))
-                + " символов.",
-                None,
-            )
-            for start in range(0, len(prompt), 3500):
-                with suppress(TelegramAPIError):
-                    await bot.send_message(
-                        chat_id, prompt[start : start + 3500], parse_mode=None
-                    )
+            source, length, digest, stamp = self._prompt_info()
+            lines = [
+                "Промпт: " + source,
+                str(length) + " символов, sha256 " + digest,
+            ]
+            if stamp:
+                lines.append("изменён " + stamp)
+            await self._edit_message(bot, message, "\n".join(lines), None)
         elif action == "noop":
             await self._edit_message(bot, message, "Ничего не менял.", None)
 

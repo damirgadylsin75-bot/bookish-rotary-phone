@@ -356,3 +356,42 @@ def test_system_prompt_comes_from_file_verbatim(tmp_path: Path) -> None:
     missing, source2 = load_system_prompt(tmp_path / "нет.txt", fallback_name="Тест")
     assert source2 == "встроенный"
     assert "«Тест»" in missing
+
+def test_unlock_button_shows_only_prompt_passport(tmp_path: Path) -> None:
+    """Кнопка 🔓 не выводит текст промпта, только путь, длину и отпечаток."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "admin6.sqlite3")
+        await memory.open()
+        app = BotApp(_settings(tmp_path), ai=FakeAI(), memory=memory, keys=KeyPool(["k"]))
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+
+        prompt_file = tmp_path / "systemprompt.txt"
+        secret = "СЕКРЕТНЫЙ ТЕКСТ ПРОМПТА"
+        prompt_file.write_text("# " + secret + "\n" + "х" * 500, encoding="utf-8")
+        app._prompt_paths = [prompt_file]
+        app._prompt_cache = ("", -1.0)
+
+        class Callback:
+            chat = type("Chat", (), {"id": OWNER})()
+            from_user = FakeUser(OWNER)
+            message = FakeMessage(OWNER, "")
+            data = "sys:prompt"
+
+            async def answer(self, *args: Any, **kwargs: Any) -> bool:
+                return True
+
+        try:
+            await app.on_callback(Callback(), bot)  # type: ignore[arg-type]
+            shown = "\n".join(text for _cid, text in bot.sent)
+            assert secret not in shown, "текст промпта в чат не уходит"
+            assert str(prompt_file) in shown
+            assert "sha256" in shown
+            assert "символов" in shown
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
