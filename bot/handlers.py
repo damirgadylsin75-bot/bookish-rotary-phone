@@ -37,6 +37,7 @@ from .ratelimit import RateLimiter
 from .telegram_ui import (
     ParsedReply,
     html_to_plain,
+    latex_to_plain,
     parse_reply,
     reveal_parts,
     split_html,
@@ -1066,7 +1067,10 @@ class BotApp:
     DECODE_PROMPT = (
         "Перепиши весь рукописный текст с фотографии дословно: сохраняй структуру "
         "абзацев, нумерацию, переносы и даже описки автора. Ничего не сокращай и не "
-        "пересказывай. Выведи только текст, без пояснений и оценок."
+        "пересказывай. Выведи только текст, без пояснений и оценок. "
+        "Не используй LaTeX и Markdown: никаких $, \\gamma, ^, _, **, #. "
+        "Знаки пиши так, как они стоят в тетради, обычными символами. "
+        "Если символ не читается, поставь [?] вместо догадки."
     )
 
     def _decode_messages(self, image: str) -> list[dict[str, Any]]:
@@ -1144,6 +1148,7 @@ class BotApp:
                 "Не получилось прочитать. Нужно фото почётче, без бликов."
             )
             return
+        text = latex_to_plain(text)
         parts = [text[i : i + 3500] for i in range(0, len(text), 3500)] or ["(пусто)"]
         await message.answer("Расшифровка:")
         for part in parts:

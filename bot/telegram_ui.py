@@ -463,3 +463,80 @@ def reveal_parts(text: str, steps: int = 8) -> list[str]:
     if parts and parts[-1] != text:
         parts.append(text)
     return parts or [text]
+
+# Латех в ответах модели: в тетради такого нет, в Telegram он не рендерится.
+_LATEX_SYMBOLS = {
+    r"\alpha": "α", r"\beta": "β", r"\gamma": "γ", r"\delta": "δ",
+    r"\Delta": "Δ", r"\epsilon": "ε", r"\varepsilon": "ε", r"\zeta": "ζ",
+    r"\eta": "η", r"\theta": "θ", r"\Theta": "Θ", r"\kappa": "κ",
+    r"\lambda": "λ", r"\Lambda": "Λ", r"\mu": "μ", r"\nu": "ν", r"\xi": "ξ",
+    r"\pi": "π", r"\rho": "ρ", r"\sigma": "σ", r"\Sigma": "Σ", r"\tau": "τ",
+    r"\phi": "φ", r"\varphi": "φ", r"\chi": "χ", r"\psi": "ψ", r"\omega": "ω",
+    r"\Omega": "Ω", r"\circ": "°", r"\degree": "°", r"\cdot": "·",
+    r"\times": "×", r"\div": "÷", r"\pm": "±", r"\mp": "∓", r"\leq": "≤",
+    r"\le": "≤", r"\geq": "≥", r"\ge": "≥", r"\neq": "≠", r"\ne": "≠",
+    r"\approx": "≈", r"\infty": "∞", r"\sum": "∑", r"\int": "∫",
+    r"\rightarrow": "→", r"\to": "→", r"\Rightarrow": "⇒",
+    r"\leftarrow": "←", r"\angle": "∠", r"\perp": "⊥", r"\parallel": "∥",
+    r"\triangle": "△", r"\square": "□", r"\percent": "%",
+}
+_SUPERSCRIPT = str.maketrans("0123456789+-()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾ⁿ")
+_SUBSCRIPT = str.maketrans("0123456789+-()n", "₀₁₂₃₄₅₆₇₈₉₊₋₍₎ₙ")
+
+
+def latex_to_plain(text: str) -> str:
+    """Убирает латех: он не рендерится в Telegram и его нет в тетрадях.
+
+    Правит только оформление, текст не трогает: команды становятся символами,
+    \\frac{a}{b} — «a/b», степени — надстрочными знаками, доллары уходят.
+    """
+    if not text or ("\\" not in text and "$" not in text):
+        return text
+    out = text
+    # Градусы пишутся по-разному: ^\circ, ^{\circ}, \circ, \degree
+    for degree in (r"^{\circ}", r"^\circ", r"{\circ}", r"\circ", r"\degree"):
+        out = out.replace(degree, "°")
+    for command, symbol in sorted(_LATEX_SYMBOLS.items(), key=lambda item: -len(item[0])):
+        out = out.replace(command, symbol)
+
+    # Дроби и корни: \frac{a}{b} -> (a)/(b), \sqrt{x} -> √(x)
+    while True:
+        start = out.find(r"\frac")
+        if start < 0:
+            break
+        head = out.find("{", start)
+        middle = out.find("}", head)
+        tail = out.find("{", middle)
+        end = out.find("}", tail)
+        if min(head, middle, tail, end) < 0:
+            out = out[:start] + out[start + 5:]
+            continue
+        numerator = out[head + 1 : middle].strip()
+        denominator = out[tail + 1 : end].strip()
+        out = out[:start] + "(" + numerator + ")/(" + denominator + ")" + out[end + 1 :]
+    while True:
+        start = out.find(r"\sqrt")
+        head = out.find("{", start) if start >= 0 else -1
+        end = out.find("}", head) if head >= 0 else -1
+        if start < 0 or head < 0 or end < 0:
+            break
+        out = out[:start] + "√(" + out[head + 1 : end].strip() + ")" + out[end + 1 :]
+
+    # Степени: ^{2} и ^2 -> ², ^{\circ} уже стал °
+    out = re.sub(
+        r"\^\{?([0-9n]{1,3})\}?",
+        lambda match: match.group(1).translate(_SUPERSCRIPT),
+        out,
+    )
+    # Индексы: A_{1} и A_1 -> A₁
+    out = re.sub(
+        r"_\{?([0-9n]{1,3})\}?",
+        lambda match: match.group(1).translate(_SUBSCRIPT),
+        out,
+    )
+    for junk in (r"\left", r"\right", r"\,", r"\;", r"\!", r"\ ", r"\quad", r"\displaystyle"):
+        out = out.replace(junk, " ")
+    # Служебные фигурные скобки-группировки, доллары и оставшиеся крышки
+    out = out.replace("{", "").replace("}", "")
+    out = out.replace("$", "").replace("^", "")
+    return re.sub(r"[ \t]{2,}", " ", out)

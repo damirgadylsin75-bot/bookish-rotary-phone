@@ -189,3 +189,34 @@ def test_reveal_parts_grow_to_full_text() -> None:
     lengths = [len(part) for part in parts]
     assert lengths == sorted(lengths), "куски только растут"
     assert all(part == text[: len(part)] for part in parts), "куски — префиксы текста"
+
+def test_latex_is_removed_from_transcription() -> None:
+    from bot.telegram_ui import latex_to_plain
+
+    example = r"MN (рисунок 1): $A_1 - A + 180^\circ + \gamma$"
+    assert latex_to_plain(example) == "MN (рисунок 1): A₁ - A + 180° + γ"
+
+
+def test_latex_fractions_and_roots() -> None:
+    from bot.telegram_ui import latex_to_plain
+
+    assert latex_to_plain(r"\frac{a}{b}") == "(a)/(b)"
+    assert latex_to_plain(r"\sqrt{x^2+1}") == "√(x²+1)"
+    assert latex_to_plain(r"30^\circ и \alpha") == "30° и α"
+
+
+def test_plain_text_is_untouched() -> None:
+    from bot.telegram_ui import latex_to_plain
+
+    plain = "Конспект: линейный масштаб, 0,1 мм. Всё как в тетради."
+    assert latex_to_plain(plain) == plain
+    assert latex_to_plain("") == ""
+
+
+def test_decode_prompt_forbids_latex() -> None:
+    from bot.handlers import BotApp
+
+    prompt = BotApp.DECODE_PROMPT
+    assert "LaTeX" in prompt
+    assert "дословно" in prompt
+    assert "[?]" in prompt
