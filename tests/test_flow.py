@@ -505,3 +505,56 @@ def test_photo_goes_to_model_as_image(tmp_path: Path) -> None:
             await memory.close()
 
     asyncio.run(scenario())
+
+class BrokenAI:
+    model = "deepseek/deepseek-v4.1-flash-1017-free"
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        raise AIError("HTTP 429: cache-only admission rejected")
+
+
+class GoodBodyAI:
+    model = "deepseek-v4-1-flash-1017"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        self.calls += 1
+        return "ответ от coarena"
+
+
+def test_text_falls_back_to_coarena_when_tokenrouter_throttles(tmp_path: Path) -> None:
+    """Если tokenrouter режет запрос (429), бот отвечает через coarena."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "chain.sqlite3")
+        await memory.open()
+        coa_text = GoodBodyAI()
+        app = BotApp(
+            _settings(tmp_path),
+            ai=BrokenAI(),  # type: ignore[arg-type]
+            memory=memory,
+            keys=KeyPool(["sk-1"]),
+            coa_keys=KeyPool(["coa-1", "coa-2"]),
+            ai_text=coa_text,  # type: ignore[arg-type]
+        )
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            await app._process(
+                chat_id=11,
+                user_id=11,
+                username="u",
+                first_name="Имя",
+                text="привет",
+                reply_to=None,
+            )
+            assert coa_text.calls == 1, "должен сработать запасной провайдер"
+            assert any("ответ от coarena" in text for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

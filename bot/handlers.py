@@ -132,6 +132,7 @@ class BotApp:
         keys: KeyPool,
         ai_coa: AIClient | None = None,
         coa_keys: KeyPool | None = None,
+        ai_text: AIClient | None = None,
     ) -> None:
         self.settings = settings
         self.ai = ai
@@ -139,6 +140,8 @@ class BotApp:
         self.keys = keys
         self.ai_coa = ai_coa
         self.coa = coa_keys or KeyPool([])
+        # Текстовые запросы: coarena (быстро, 32 ключа) и tokenrouter как запас.
+        self.ai_text = ai_text
         self.bot: Bot | None = None
         self.bot_id = 0
         self.bot_username = ""
@@ -827,71 +830,83 @@ class BotApp:
         deep: bool = False,
         route: str = "sk",
     ) -> str | None:
-        """Запрос к модели: стрим в сообщение или обычный ответ (None = уже показан)."""
-        use_coa = route == "coa" and self.ai_coa is not None and self.coa.size > 0
-        client = self.ai_coa if use_coa else self.ai
-        pool = self.coa if use_coa else self.keys
-        extra = {"reasoning_effort": "low"} if use_coa else None
+        """Запрос к модели: основная цепочка провайдеров и запасная."""
+        coa_extra = {"thinking": {"type": "disabled"}, "reasoning_effort": "low"}
+        attempts: list[tuple[str, AIClient, KeyPool, dict[str, Any] | None]] = []
+        if route == "coa" and self.ai_coa is not None and self.coa.size > 0:
+            attempts.append(("coa/gemini", self.ai_coa, self.coa, {"reasoning_effort": "low"}))
+        if self.ai_text is not None and self.coa.size > 0:
+            attempts.append(("coa/deepseek", self.ai_text, self.coa, coa_extra))
+        attempts.append(("tokenrouter", self.ai, self.keys, None))
+        last_error: AIError | None = None
         async with typing_indicator(bot, chat_id):
-            async with self._semaphore:
-                if pool.free == 0:
-                    position = pool.position()
-                    eta = pool.eta_seconds(position)
-                    await self._send(
-                        bot,
-                        chat_id,
-                        "Все ключи заняты, ты "
-                        + str(position)
-                        + "-й в очереди. Ждать примерно "
-                        + str(max(1, int(round(eta))))
-                        + " с.",
-                    )
-                tries = 0
-                last_key = ""
-                while True:
-                    tries += 1
-                    lease = await pool.acquire(avoid=last_key or None)
-                    last_key = lease.key
-                    if lease.waited > 2:
-                        log.info(
-                            "Ключ выдан после ожидания %.0f c (chat %s)",
-                            lease.waited,
-                            chat_id,
-                        )
-                    try:
-                        return await self._call_model(
+            for label, client, pool, extra in attempts:
+                async with self._semaphore:
+                    if pool.free == 0:
+                        position = pool.position()
+                        eta = pool.eta_seconds(position)
+                        await self._send(
                             bot,
                             chat_id,
-                            user_id,
-                            context,
-                            reply_to,
-                            lease.key,
-                            deep,
-                            client=client,
-                            extra=extra,
+                            "Все ключи заняты, ты "
+                            + str(position)
+                            + "-й в очереди. Ждать примерно "
+                            + str(max(1, int(round(eta))))
+                            + " с.",
                         )
-                    except AIAuthError as exc:
-                        # Провайдер не принял ключ: убираем его и берём следующий.
-                        pool.mark_failed(lease.key, str(exc))
-                        if pool.size == 0:
-                            raise AIError(
-                                "все ключи отклонены провайдером"
-                            ) from None
-                        if tries >= 3:
-                            raise
-                        continue
-                    except AIError as exc:
-                        # Таймаут или сетевой сбой: другой ключ часто помогает.
-                        if tries < 2 and _is_retryable(exc):
+                    tries = 0
+                    last_key = ""
+                    while True:
+                        tries += 1
+                        lease = await pool.acquire(avoid=last_key or None)
+                        last_key = lease.key
+                        if lease.waited > 2:
                             log.info(
-                                "Повторю запрос другим ключом (%s, попытка %s)",
-                                exc,
-                                tries + 1,
+                                "Ключ выдан после ожидания %.0f c (chat %s)",
+                                lease.waited,
+                                chat_id,
                             )
+                        try:
+                            return await self._call_model(
+                                bot,
+                                chat_id,
+                                user_id,
+                                context,
+                                reply_to,
+                                lease.key,
+                                deep,
+                                client=client,
+                                extra=extra,
+                            )
+                        except AIAuthError as exc:
+                            pool.mark_failed(lease.key, str(exc))
+                            if pool.size == 0:
+                                last_error = AIError(
+                                    "все ключи отклонены провайдером"
+                                )
+                                break
+                            if tries >= 3:
+                                last_error = exc
+                                break
                             continue
-                        raise
-                    finally:
-                        pool.release(lease)
+                        except AIError as exc:
+                            last_error = exc
+                            if tries < 2 and _is_retryable(exc):
+                                log.info(
+                                    "Повторю запрос другим ключом (%s, попытка %s)",
+                                    exc,
+                                    tries + 1,
+                                )
+                                continue
+                            log.warning(
+                                "Провайдер %s не ответил: %s — пробую следующий",
+                                label,
+                                exc,
+                            )
+                            break
+                        finally:
+                            pool.release(lease)
+        raise last_error or AIError("ни один провайдер не ответил")
 
     async def _call_model(
         self,
