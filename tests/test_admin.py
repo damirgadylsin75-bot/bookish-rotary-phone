@@ -246,3 +246,41 @@ def test_exclusive_decode_uses_only_coa_with_low_reasoning(tmp_path: Path) -> No
             await memory.close()
 
     asyncio.run(scenario())
+
+def test_exclusive_key_message_is_hidden_and_short_lived(tmp_path: Path) -> None:
+    """Ключ не висит в чате открытым: спойлер + автоудаление."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "admin4.sqlite3")
+        await memory.open()
+        settings = replace(
+            _settings(tmp_path),
+            exclusive_user_ids=frozenset({EXCLUSIVE}),
+        )
+        app = BotApp(
+            settings,
+            ai=FakeAI(),
+            memory=memory,
+            keys=KeyPool(["sk-1", "sk-2"]),
+            coa_keys=KeyPool(["coa-1"]),
+        )
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            class Callback:
+                chat = type("Chat", (), {"id": EXCLUSIVE})()
+                from_user = FakeUser(EXCLUSIVE)
+                reply_to_message = None
+
+            await app._send_exclusive_key(bot, Callback(), "sk")  # type: ignore[arg-type]
+            # первые два сообщения — от выдачи ключа (сам ключ + возможное эхо)
+            joined = "\n".join(text for _cid, text in bot.sent)
+            assert "tg-spoiler" in joined, "ключ должен быть скрыт спойлером"
+            assert "sk-1" in joined
+            assert "удалю через 90 секунд" in joined
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

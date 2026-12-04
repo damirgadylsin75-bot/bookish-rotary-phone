@@ -1245,12 +1245,27 @@ class BotApp:
             )
 
         text = (
-            "🔑 <b>Твой ключ</b> — " + label + ", закреплён за этим аккаунтом:\n"
-            "<code>" + key + "</code>\n\n"
+            "🔑 <b>Ключ для задачи</b> — " + label + "\n"
+            "Нажми на скрытый текст, чтобы показать ключ:\n"
+            "<tg-spoiler><code>" + key + "</code></tg-spoiler>\n\n"
             "Base URL: <code>" + base + "</code>\n"
-            "Модель: <code>" + model + "</code>"
+            "Модель: <code>" + model + "</code>\n\n"
+            "<i>Сообщение удалю через 90 секунд.</i>"
         )
-        await bot.send_message(message.chat.id, text, parse_mode=ParseMode.HTML)
+        sent = await bot.send_message(
+            message.chat.id, text, parse_mode=ParseMode.HTML
+        )
+        message_id = getattr(sent, "message_id", None)
+        if message_id:
+            self._spawn(self._auto_delete(message.chat.id, int(message_id), 90))
+
+    async def _auto_delete(self, chat_id: int, message_id: int, delay: float) -> None:
+        """Удаляет сообщение с ключом, чтобы оно не висело в истории чата."""
+        await asyncio.sleep(delay)
+        if self.bot is None:
+            return
+        with suppress(TelegramAPIError):
+            await self.bot.delete_message(chat_id, message_id)
 
     async def _send_reply(self, chat_id: int, reply: ParsedReply, reply_to: Message | None) -> None:
         bot = self.bot
