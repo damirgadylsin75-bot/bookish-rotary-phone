@@ -13,6 +13,7 @@ import logging
 import time
 from contextlib import asynccontextmanager, suppress
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -138,7 +139,10 @@ class BotApp:
         self.bot_id = 0
         self.bot_username = ""
         # Промпт живёт в файле на сервере: правится без пересборки.
-        self._prompt_paths = [
+        self._prompt_paths = []
+        if settings.system_prompt_file:
+            self._prompt_paths.append(Path(settings.system_prompt_file))
+        self._prompt_paths += [
             settings.data_dir / DEFAULT_PROMPT_FILE,
             BASE_DIR / DEFAULT_PROMPT_FILE,
         ]

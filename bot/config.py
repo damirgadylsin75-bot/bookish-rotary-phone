@@ -143,6 +143,8 @@ class Settings:
     port_from_env: bool = False
     telegram_proxy: str = ""
     telegram_api_url: str = ""
+    # Путь к файлу с системным промптом (если задан в SYSTEM_PROMPT_FILE).
+    system_prompt_file: str = ""
     # Показывать ответ по мере генерации (SSE) вместо ожидания целиком.
     ai_stream: bool = False
     # Показывать готовый текст «по кусочкам» — эффект печатания без риска обрыва.
@@ -248,6 +250,7 @@ class Settings:
             port_from_env=bool(port_raw),
             telegram_proxy=_env_first(*PROXY_ENV_NAMES),
             telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
+            system_prompt_file=_env("SYSTEM_PROMPT_FILE"),
             # Стрим у роутера нестабилен и не быстрее: по умолчанию выключен.
             ai_stream=_env_bool("AI_STREAM", False),
             ai_typing=_env_bool("AI_TYPING", True),
