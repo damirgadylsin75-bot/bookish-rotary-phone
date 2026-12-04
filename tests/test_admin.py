@@ -395,3 +395,30 @@ def test_unlock_button_shows_only_prompt_passport(tmp_path: Path) -> None:
             await memory.close()
 
     asyncio.run(scenario())
+
+def test_prompt_button_does_not_touch_coarena(tmp_path: Path) -> None:
+    """Кнопка 🔓 только показывает паспорт промпта: никаких запросов в coarena."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "admin7.sqlite3")
+        await memory.open()
+        app = BotApp(_settings(tmp_path), ai=FakeAI(), memory=memory, keys=KeyPool(["k"]))
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            class Message:
+                chat = type("Chat", (), {"id": OWNER})()
+
+                async def edit_text(self, text: str, **kwargs: Any) -> bool:
+                    return True
+
+            await app._handle_system(bot, Message(), "prompt")  # type: ignore[arg-type]
+            shown = "\n".join(text for _cid, text in bot.sent)
+            assert "coarena" not in shown.lower(), shown
+            assert "Промпт:" in shown
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

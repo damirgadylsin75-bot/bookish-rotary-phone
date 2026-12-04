@@ -353,6 +353,13 @@ async def run() -> None:
         max_retries=settings.ai_max_retries,
     )
     log.info(
+        "Текст: модель %s через %s | расшифровка фото: %s через %s",
+        settings.ai_model,
+        settings.ai_base_url,
+        settings.coa_model,
+        settings.coa_base_url,
+    )
+    log.info(
         "Эксклюзивные аккаунты: %s | админы: %s",
         sorted(settings.exclusive_user_ids) or "нет",
         sorted(settings.admin_ids) or "нет",
