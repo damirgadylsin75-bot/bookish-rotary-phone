@@ -18,6 +18,13 @@ from dataclasses import dataclass, field
 log = logging.getLogger(__name__)
 
 
+def next_utc_midnight(now: float | None = None) -> float:
+    """Момент ближайшего 00:00 UTC — когда у coa-ключей сбрасывается лимит."""
+    current = time.time() if now is None else now
+    day = 86400.0
+    return (math.floor(current / day) + 1) * day
+
+
 class KeyPoolError(RuntimeError):
     """Пул не может выдать ключ (например, ни одного ключа не задано)."""
 
@@ -57,6 +64,7 @@ class KeyPool:
         self.waited_total = 0.0
         self.max_queue = 0
         self.bad_keys: list[str] = []
+        self.exhausted: dict[str, float] = {}
         self.reserved: list[str] = []
 
     # --- состояние --------------------------------------------------------
@@ -104,6 +112,7 @@ class KeyPool:
 
         avoid — ключ, который только что подвёл: по возможности берём другой.
         """
+        self._revive()
         if not self._keys:
             raise KeyPoolError("не задано ни одного API-ключа")
         key = self._free_key(avoid)
@@ -136,6 +145,7 @@ class KeyPool:
 
     def peek(self) -> str:
         """Первый ключ пула (для закрепления за аккаунтом)."""
+        self._revive()
         if not self._keys:
             raise KeyPoolError("не задано ни одного API-ключа")
         return self._keys[0]
@@ -149,6 +159,46 @@ class KeyPool:
         self.reserved.append(key)
         log.info("Ключ %s… закреплён за аккаунтом и выведен из ротации", key[-4:])
         return True
+
+    def mark_exhausted(self, key: str, reason: str = "", reset_at: float | None = None) -> bool:
+        """Ключ упёрся в суточный лимит: вернём его в пул после 00:00 UTC."""
+        if key not in self._keys:
+            return False
+        self._keys.remove(key)
+        self._busy.pop(key, None)
+        until = next_utc_midnight() if reset_at is None else reset_at
+        self.exhausted[key] = until
+        log.warning(
+            "Ключ %s… до лимита (%s), вернётся после сброса в %s UTC",
+            key[-4:],
+            reason or "quota",
+            time.strftime("%d.%m %H:%M", time.gmtime(until)),
+        )
+        return True
+
+    def _revive(self) -> None:
+        """Возвращает ключи, у которых прошёл суточный сброс."""
+        if not self.exhausted:
+            return
+        now = time.time()
+        for key, until in list(self.exhausted.items()):
+            if now < until:
+                continue
+            self.exhausted.pop(key, None)
+            if key not in self._keys:
+                self._keys.append(key)
+            log.info("Ключ %s… снова в работе после сброса лимита", key[-4:])
+
+    def mark_failed(self, key: str, reason: str = "") -> None:
+        """Мягкая отбраковка: лимит — до сброса, отзыв ключа — навсегда."""
+        text = reason.lower()
+        quota = ("quota" in text) or ("429" in text) or ("402" in text) or (
+            "credit" in text
+        ) or ("billing" in text) or ("limit" in text) or ("insufficient" in text)
+        if quota:
+            self.mark_exhausted(key, reason)
+        else:
+            self.mark_bad(key, reason)
 
     def mark_bad(self, key: str, reason: str = "") -> bool:
         """Убирает ключ из пула навсегда (провайдер его не принимает)."""
@@ -189,6 +239,7 @@ class KeyPool:
             "ключей "
             + str(self.size)
             + (" (отбраковано " + str(len(self.bad_keys)) + ")" if self.bad_keys else "")
+            + (" (на лимите " + str(len(self.exhausted)) + ")" if self.exhausted else "")
             + ": свободно "
             + str(self.free)
             + ", занято "

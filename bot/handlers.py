@@ -1,4 +1,4 @@
-"""Обработчики Telegram: команды, текст, кнопки и общение с моделью.
+﻿"""Обработчики Telegram: команды, текст, кнопки и общение с моделью.
 
 Здесь живёт вся логика: доступ, лимиты, память, вызов DeepSeek, рендер ответа
 (HTML + кнопки) и фоновое сжатие истории в резюме.
@@ -774,7 +774,7 @@ class BotApp:
                         )
                     except AIAuthError as exc:
                         # Провайдер не принял ключ: убираем его и берём следующий.
-                        self.keys.mark_bad(lease.key, str(exc))
+                        self.keys.mark_failed(lease.key, str(exc))
                         if self.keys.size == 0:
                             raise AIError(
                                 "все ключи отклонены провайдером"
@@ -1164,7 +1164,7 @@ class BotApp:
                 )
                 return second if len(second) > len(text) else text
             except AIAuthError as exc:
-                pool.mark_bad(lease.key, str(exc))
+                pool.mark_failed(lease.key, str(exc))
                 log.warning("Расшифровка через %s: ключ отклонён (%s)", label, exc)
             except AIError as exc:
                 log.warning("Расшифровка через %s не вышла: %s", label, exc)

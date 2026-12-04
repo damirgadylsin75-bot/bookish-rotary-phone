@@ -133,3 +133,38 @@ def test_bad_key_is_removed_and_next_is_used() -> None:
         assert pool.mark_bad("нет такого") is False
 
     asyncio.run(scenario())
+
+def test_next_utc_midnight() -> None:
+    from bot.keypool import next_utc_midnight
+
+    # 2026-12-04 09:30:00 UTC — сброс будет в 2026-12-05 00:00:00 UTC
+    assert next_utc_midnight(1796386200.0) == 1796428800.0
+
+
+def test_exhausted_key_returns_after_reset() -> None:
+    """Ключ на суточном лимите возвращается в пул после 00:00 UTC."""
+
+    async def scenario() -> None:
+        pool = KeyPool(["k1", "k2"])
+        assert pool.mark_exhausted("k1", "insufficient_quota", reset_at=1.0)
+        assert pool.size == 1, "лимитный ключ временно вне ротации"
+        assert pool.exhausted and "k1" in pool.exhausted
+
+        lease = await pool.acquire()
+        assert lease.key == "k2", "пока лимит не сброшен, работаем на другом ключе"
+        pool.release(lease)
+
+        await asyncio.sleep(0)  # сброс уже в прошлом (reset_at=1.0)
+        assert pool.size == 2, "после сброса ключ вернулся"
+        assert not pool.exhausted
+
+    asyncio.run(scenario())
+
+
+def test_mark_failed_separates_quota_from_revoked() -> None:
+    pool = KeyPool(["k1", "k2", "k3"])
+    pool.mark_failed("k1", "HTTP 402: insufficient_quota")
+    pool.mark_failed("k2", "ключ отклонён: HTTP 401 Unauthorized")
+    assert "k1" in pool.exhausted, "лимит — мягкая отбраковка"
+    assert pool.bad_keys == ["k2"], "401 — ключ отозван навсегда"
+    assert pool.size == 1, "оба выведены из работы"
