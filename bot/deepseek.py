@@ -247,6 +247,7 @@ class AIClient:
         max_tokens: int = 0,
         api_key: str | None = None,
         deep: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         """Отдаёт куски ответа по мере генерации (SSE).
 
@@ -266,6 +267,8 @@ class AIClient:
         if deep:
             payload.pop("thinking", None)
             payload["reasoning_effort"] = "low"
+        if extra:
+            payload.update(extra)
         request_key = api_key or self._api_key
         headers = (
             {"Authorization": "Bearer " + request_key} if request_key else {}

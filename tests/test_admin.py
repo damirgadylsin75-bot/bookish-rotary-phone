@@ -247,8 +247,8 @@ def test_exclusive_decode_uses_only_coa_with_low_reasoning(tmp_path: Path) -> No
 
     asyncio.run(scenario())
 
-def test_exclusive_key_message_is_hidden_and_short_lived(tmp_path: Path) -> None:
-    """Ключ не висит в чате открытым: спойлер + автоудаление."""
+def test_exclusive_button_switches_route_without_showing_keys(tmp_path: Path) -> None:
+    """Кнопка только переключает пул: ни ключей, ни моделей в чат не уходит."""
 
     async def scenario() -> None:
         memory = ChatMemory(tmp_path / "admin4.sqlite3")
@@ -271,14 +271,15 @@ def test_exclusive_key_message_is_hidden_and_short_lived(tmp_path: Path) -> None
             class Callback:
                 chat = type("Chat", (), {"id": EXCLUSIVE})()
                 from_user = FakeUser(EXCLUSIVE)
-                reply_to_message = None
 
-            await app._send_exclusive_key(bot, Callback(), "sk")  # type: ignore[arg-type]
-            # первые два сообщения — от выдачи ключа (сам ключ + возможное эхо)
+            await app._switch_route(bot, Callback(), "coa")  # type: ignore[arg-type]
+            await app._switch_route(bot, Callback(), "sk")  # type: ignore[arg-type]
+
             joined = "\n".join(text for _cid, text in bot.sent)
-            assert "tg-spoiler" in joined, "ключ должен быть скрыт спойлером"
-            assert "sk-1" in joined
-            assert "удалю через 90 секунд" in joined
+            assert "coa-1" not in joined and "sk-1" not in joined, "ключи не показываем"
+            assert "Base URL" not in joined
+            assert "Режим" in joined
+            assert await memory.get_pref(EXCLUSIVE, "route") == "sk"
         finally:
             await app.aclose()
             await memory.close()

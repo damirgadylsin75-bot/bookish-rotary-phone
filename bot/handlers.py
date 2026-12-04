@@ -594,7 +594,7 @@ class BotApp:
             return
         # Навигационные кнопки — мгновенный текст, без запроса к модели.
         if data.startswith("x:"):
-            await self._send_exclusive_key(bot, message, data[2:])
+            await self._switch_route(bot, message, data[2:])
             return
         if data.lower() in STATIC_CALLBACKS:
             await self._edit_message(bot, message, self._help_text(), None)
@@ -661,9 +661,15 @@ class BotApp:
             user_id, username, chat_id, ("[фото] " + text) if image else text
         )
         context = await self._context_for(chat_id, user_id, text, image)
+        # Эксклюзивный аккаунт сам выбирает пул кнопкой; остальным — sk.
+        route = await self.memory.get_pref(user_id, "route") or "sk"
+        if user_id not in self.settings.exclusive_user_ids:
+            route = "sk"
 
         try:
-            raw = await self._ask_model(bot, chat_id, user_id, context, reply_to, deep)
+            raw = await self._ask_model(
+                bot, chat_id, user_id, context, reply_to, deep, route
+            )
         except KeyPoolError as exc:
             log.error("Пул ключей пуст: %s", exc)
             await self._send(bot, chat_id, "😔 Ключи API не настроены: LLM_API_KEYS пуст.")
@@ -743,13 +749,18 @@ class BotApp:
         context: list[dict[str, str]],
         reply_to: Message | None,
         deep: bool = False,
+        route: str = "sk",
     ) -> str | None:
         """Запрос к модели: стрим в сообщение или обычный ответ (None = уже показан)."""
+        use_coa = route == "coa" and self.ai_coa is not None and self.coa.size > 0
+        client = self.ai_coa if use_coa else self.ai
+        pool = self.coa if use_coa else self.keys
+        extra = {"reasoning_effort": "low"} if use_coa else None
         async with typing_indicator(bot, chat_id):
             async with self._semaphore:
-                if self.keys.free == 0:
-                    position = self.keys.position()
-                    eta = self.keys.eta_seconds(position)
+                if pool.free == 0:
+                    position = pool.position()
+                    eta = pool.eta_seconds(position)
                     await self._send(
                         bot,
                         chat_id,
@@ -763,7 +774,7 @@ class BotApp:
                 last_key = ""
                 while True:
                     tries += 1
-                    lease = await self.keys.acquire(avoid=last_key or None)
+                    lease = await pool.acquire(avoid=last_key or None)
                     last_key = lease.key
                     if lease.waited > 2:
                         log.info(
@@ -773,12 +784,20 @@ class BotApp:
                         )
                     try:
                         return await self._call_model(
-                            bot, chat_id, user_id, context, reply_to, lease.key, deep
+                            bot,
+                            chat_id,
+                            user_id,
+                            context,
+                            reply_to,
+                            lease.key,
+                            deep,
+                            client=client,
+                            extra=extra,
                         )
                     except AIAuthError as exc:
                         # Провайдер не принял ключ: убираем его и берём следующий.
-                        self.keys.mark_failed(lease.key, str(exc))
-                        if self.keys.size == 0:
+                        pool.mark_failed(lease.key, str(exc))
+                        if pool.size == 0:
                             raise AIError(
                                 "все ключи отклонены провайдером"
                             ) from None
@@ -796,7 +815,7 @@ class BotApp:
                             continue
                         raise
                     finally:
-                        self.keys.release(lease)
+                        pool.release(lease)
 
     async def _call_model(
         self,
@@ -807,28 +826,33 @@ class BotApp:
         reply_to: Message | None,
         api_key: str,
         deep: bool = False,
+        client: AIClient | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> str | None:
         """Один вызов модели конкретным ключом: стрим, при сбое — обычный ответ."""
+        client = client or self.ai
         draft: Any = None
         streaming = (
             self.settings.ai_stream
-            and hasattr(self.ai, "stream")
+            and hasattr(client, "stream")
             and time.monotonic() >= self._stream_off_until
         )
         if streaming:
             done, draft = await self._stream_answer(
-                bot, chat_id, user_id, context, reply_to, api_key, deep
+                bot, chat_id, user_id, context, reply_to, api_key, deep,
+                client=client, extra=extra,
             )
             if done:
                 return None
             # Стрим оборвался: доделываем обычным запросом и переписываем черновик.
             log.info("Стрим прервался, догоняю ответ обычным запросом (chat %s)", chat_id)
-        raw = await self.ai.chat(
+        raw = await client.chat(
             context,
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_output_tokens,
             api_key=api_key,
             deep=deep,
+            extra=extra,
         )
         if draft is not None:
             reply = parse_reply(raw)
@@ -848,22 +872,26 @@ class BotApp:
         reply_to: Message | None,
         api_key: str,
         deep: bool = False,
+        client: AIClient | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> tuple[bool, Any]:
         """Показывает ответ по мере генерации.
 
         Возвращает (готово, черновик): готово=False — нужно доделать обычным
         запросом, а черновик (если есть) надо переписать итоговым текстом.
         """
+        streamer = client or self.ai
         placeholder: Any = None
         pieces: list[str] = []
         last_edit = 0.0
         try:
-            async for piece in self.ai.stream(
+            async for piece in streamer.stream(
                 context,
                 temperature=self.settings.temperature,
                 max_tokens=self.settings.max_output_tokens,
                 api_key=api_key,
                 deep=deep,
+                extra=extra,
             ):
                 pieces.append(piece)
                 now = time.monotonic()
@@ -1206,66 +1234,36 @@ class BotApp:
         )
         return text, markup
 
-    async def _send_exclusive_key(self, bot: Bot, message: Any, pool_name: str) -> None:
+    async def _switch_route(self, bot: Bot, message: Any, pool_name: str) -> None:
+        """Кнопка выбора: какой пул ключей обслуживает запросы этого человека."""
         user = getattr(message, "from_user", None)
         user_id = int(getattr(user, "id", 0) or 0)
-        exclusives = self.settings.exclusive_user_ids
-        if not (user_id in exclusives or self._is_admin(user_id)):
+        if not (user_id in self.settings.exclusive_user_ids or self._is_admin(user_id)):
             with suppress(TelegramAPIError):
-                await bot.send_message(message.chat.id, "Эта панель только для владельца доступа.")
-            return
-
-        if pool_name == "coa":
-            pool = self.coa
-            label = "расшифровка тетрадей"
-            base = self.settings.coa_base_url
-            model = self.settings.coa_model
-        else:
-            pool = self.keys
-            label = "текстовые задачи"
-            base = self.settings.ai_base_url
-            model = self.settings.ai_model
-
-        key = await self.memory.pinned_key(user_id, pool_name)
-        if not key:
-            try:
-                key = pool.peek()
-            except KeyPoolError:
                 await bot.send_message(
-                    message.chat.id, "Свободных ключей этого типа сейчас нет."
+                    message.chat.id, "Эта панель только для владельца доступа."
                 )
-                return
-            pool.reserve(key)
-            await self.memory.pin_key(user_id, pool_name, key)
-            log.info(
-                "Ключ %s… закреплён за аккаунтом %s (пул %s)",
-                key[-4:],
-                user_id,
-                pool_name,
-            )
-
-        text = (
-            "🔑 <b>Ключ для задачи</b> — " + label + "\n"
-            "Нажми на скрытый текст, чтобы показать ключ:\n"
-            "<tg-spoiler><code>" + key + "</code></tg-spoiler>\n\n"
-            "Base URL: <code>" + base + "</code>\n"
-            "Модель: <code>" + model + "</code>\n\n"
-            "<i>Сообщение удалю через 90 секунд.</i>"
-        )
-        sent = await bot.send_message(
-            message.chat.id, text, parse_mode=ParseMode.HTML
-        )
-        message_id = getattr(sent, "message_id", None)
-        if message_id:
-            self._spawn(self._auto_delete(message.chat.id, int(message_id), 90))
-
-    async def _auto_delete(self, chat_id: int, message_id: int, delay: float) -> None:
-        """Удаляет сообщение с ключом, чтобы оно не висело в истории чата."""
-        await asyncio.sleep(delay)
-        if self.bot is None:
             return
-        with suppress(TelegramAPIError):
-            await self.bot.delete_message(chat_id, message_id)
+
+        route = "coa" if pool_name == "coa" else "sk"
+        await self.memory.set_pref(user_id, "route", route)
+
+        if route == "coa":
+            text = (
+                "📄 <b>Режим: расшифровка и картинки</b>\n"
+                "Запросы идут через Gemini 3.8: присылай фото тетради "
+                "(можно с подписью <code>/decode</code>) — верну текст.\n\n"
+                "Ключ выдаётся на один запрос и никому не показывается."
+            )
+        else:
+            text = (
+                "💬 <b>Режим: текстовые задачи, сайты, презентации</b>\n"
+                "Пиши запрос — отвечу. Картинки тоже пойму.\n\n"
+                "Ключ выдаётся на один запрос и никому не показывается."
+            )
+        log.info("Аккаунт %s переключён на пул %s", user_id, route)
+        await bot.send_message(message.chat.id, text, parse_mode=ParseMode.HTML)
+
 
     async def _send_reply(self, chat_id: int, reply: ParsedReply, reply_to: Message | None) -> None:
         bot = self.bot

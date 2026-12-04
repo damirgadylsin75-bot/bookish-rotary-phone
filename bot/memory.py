@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 CREATE INDEX IF NOT EXISTS idx_requests_user ON requests(user_id, id);
 
+-- Настройки пользователя (какой пул ключей обслуживает его запросы).
+CREATE TABLE IF NOT EXISTS prefs (
+    user_id INTEGER NOT NULL,
+    name    TEXT    NOT NULL,
+    value   TEXT    NOT NULL,
+    PRIMARY KEY (user_id, name)
+);
+
 -- Ключи, навсегда закреплённые за конкретным аккаунтом.
 CREATE TABLE IF NOT EXISTS pinned (
     user_id    INTEGER NOT NULL,
@@ -241,6 +249,24 @@ class ChatMemory:
             (keep,),
         )
         await self.db.commit()
+
+    # --- настройки пользователя -------------------------------------------
+    async def get_pref(self, user_id: int, name: str) -> str:
+        async with self.db.execute(
+            "SELECT value FROM prefs WHERE user_id = ? AND name = ?",
+            (user_id, name),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return (row["value"] if row else "") or ""
+
+    async def set_pref(self, user_id: int, name: str, value: str) -> None:
+        async with self._write_lock:
+            await self.db.execute(
+                "INSERT INTO prefs(user_id, name, value) VALUES(?, ?, ?)"
+                " ON CONFLICT(user_id, name) DO UPDATE SET value = excluded.value",
+                (user_id, name, value),
+            )
+            await self.db.commit()
 
     # --- закреплённые ключи ----------------------------------------------
     async def pinned_key(self, user_id: int, pool: str) -> str:
