@@ -592,3 +592,47 @@ def test_tokenrouter_is_primary_when_it_works(tmp_path: Path) -> None:
             await memory.close()
 
     asyncio.run(scenario())
+
+class AlwaysTimeoutAI:
+    model = "deepseek/deepseek-v4.1-flash-1017-free"
+
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+        self.timeouts.append(kwargs.get("timeout"))
+        raise AIError("модель не ответила за N с. Попробуй ещё раз")
+
+
+def test_timeout_ladder_makes_three_attempts(tmp_path: Path) -> None:
+    """Таймаут повторяется другим ключом по лестнице 60 → 120 → 180 с."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "ladder.sqlite3")
+        await memory.open()
+        ai = AlwaysTimeoutAI()
+        app = BotApp(
+            _settings(tmp_path),
+            ai=ai,  # type: ignore[arg-type]
+            memory=memory,
+            keys=KeyPool(["k1", "k2", "k3", "k4"]),
+        )
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            await app._process(
+                chat_id=13,
+                user_id=13,
+                username="u",
+                first_name="Имя",
+                text="привет",
+                reply_to=None,
+            )
+            assert ai.timeouts == [60.0, 120.0, 180.0], ai.timeouts
+            assert any("Модель не ответила" in text for text, _ in bot.sent)
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

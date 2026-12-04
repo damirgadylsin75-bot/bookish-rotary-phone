@@ -77,10 +77,12 @@ def _guess_mime(raw: bytes) -> str:
 def _is_retryable(exc: AIError) -> bool:
     """Сбой, при котором стоит попробовать другой ключ.
 
-    Таймаут сюда не входит: при длинном промпте ответ идёт минутами, и второй
-    заход только удвоит ожидание. Повторяем лишь сетевые сбои.
+    Сеть и таймаут: провайдер мог задуматься на конкретном ключе, соседний
+    часто отвечает быстрее. Сколько ждать — решает лестница таймаутов в
+    _ask_model (60 → 120 → 180 секунд).
     """
-    return "сеть:" in str(exc).lower()
+    text = str(exc).lower()
+    return "сеть:" in text or "не ответила" in text
 
 
 @asynccontextmanager
@@ -835,6 +837,9 @@ class BotApp:
             ("tokenrouter", self.ai, self.keys, None)
         ]
         last_error: AIError | None = None
+        # Лестница таймаутов: два быстрых захода (вдруг провайдер просто
+        # задумался) и один длинный, чтобы не мучить человека семь минут сразу.
+        timeouts = [60.0, 120.0, 180.0]
         async with typing_indicator(bot, chat_id):
             for label, client, pool, extra in attempts:
                 async with self._semaphore:
@@ -854,6 +859,7 @@ class BotApp:
                     last_key = ""
                     while True:
                         tries += 1
+                        attempt_timeout = timeouts[min(tries - 1, len(timeouts) - 1)]
                         lease = await pool.acquire(avoid=last_key or None)
                         last_key = lease.key
                         if lease.waited > 2:
@@ -873,6 +879,7 @@ class BotApp:
                                 deep,
                                 client=client,
                                 extra=extra,
+                                timeout=attempt_timeout,
                             )
                         except AIAuthError as exc:
                             pool.mark_failed(lease.key, str(exc))
@@ -887,7 +894,7 @@ class BotApp:
                             continue
                         except AIError as exc:
                             last_error = exc
-                            if tries < 2 and _is_retryable(exc):
+                            if tries < len(timeouts) and _is_retryable(exc):
                                 log.info(
                                     "Повторю запрос другим ключом (%s, попытка %s)",
                                     exc,
@@ -915,6 +922,7 @@ class BotApp:
         deep: bool = False,
         client: AIClient | None = None,
         extra: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> str | None:
         """Один вызов модели конкретным ключом: стрим, при сбое — обычный ответ."""
         client = client or self.ai
@@ -940,6 +948,7 @@ class BotApp:
             api_key=api_key,
             deep=deep,
             extra=extra,
+            timeout=timeout,
         )
         if draft is not None:
             reply = parse_reply(raw)

@@ -149,6 +149,7 @@ class AIClient:
         api_key: str | None = None,
         deep: bool = False,
         extra: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> str:
         """Возвращает текст ответа модели. Бросает AIError при неудаче."""
         payload: dict[str, Any] = {
@@ -182,12 +183,19 @@ class AIClient:
         while attempt <= self._max_retries:
             url = self._urls[url_index]
             try:
-                response = await self._client.post(url, json=payload, headers=headers)
+                response = await self._client.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=httpx.Timeout(
+                        timeout or self._timeout, connect=15.0, read=timeout or self._timeout
+                    ),
+                )
             except httpx.TimeoutException:
                 # Повтор только удвоит ожидание: сообщаем сразу и понятно.
                 raise AIError(
                     "модель не ответила за "
-                    + str(int(self._timeout))
+                    + str(int(timeout or self._timeout))
                     + " с. Попробуй ещё раз или сформулируй короче"
                 ) from None
             except httpx.TransportError as exc:
