@@ -14,6 +14,7 @@ from bot.memory import ChatMemory
 
 TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
 OWNER = 7851128174
+EXCLUSIVE = 5284716772
 
 
 class FakeBot:
@@ -165,6 +166,79 @@ def test_users_list_shows_usernames(tmp_path: Path) -> None:
             await app.on_users(msg)  # type: ignore[arg-type]
             assert "@vasya" in msg.replies[-1]
             assert "11" in msg.replies[-1]
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+class CapturingAI:
+    """Клиент, который запоминает параметры запроса."""
+
+    model = "gemini-3-8-flash"
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        self.calls.append(kwargs)
+        return "Линейный масштаб: шкала с делениями"
+
+
+def test_admin_shows_both_pools(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "admin2.sqlite3")
+        await memory.open()
+        coa = KeyPool(["coa-1"])
+        app = BotApp(
+            _settings(tmp_path),
+            ai=FakeAI(),
+            memory=memory,
+            keys=KeyPool(["sk-1"]),
+            ai_coa=CapturingAI(),  # type: ignore[arg-type]
+            coa_keys=coa,
+        )
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            msg = FakeMessage(OWNER, "/admin")
+            await app.on_admin(msg)  # type: ignore[arg-type]
+            text = msg.replies[-1]
+            assert "Пул текста (sk)" in text
+            assert "Пул расшифровки (coa)" in text
+            assert "ключей 1" in text
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())
+
+
+def test_exclusive_decode_uses_only_coa_with_low_reasoning(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "admin3.sqlite3")
+        await memory.open()
+        coa_ai = CapturingAI()
+        sk_ai = CapturingAI()
+        settings = replace(_settings(tmp_path), exclusive_user_id=EXCLUSIVE)
+        app = BotApp(
+            settings,
+            ai=sk_ai,  # type: ignore[arg-type]
+            memory=memory,
+            keys=KeyPool(["sk-1"]),
+            ai_coa=coa_ai,  # type: ignore[arg-type]
+            coa_keys=KeyPool(["coa-1", "coa-2"]),
+        )
+        bot = FakeBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            text = await app._decode_call("data:image/jpeg;base64,AAA", EXCLUSIVE)
+            assert text, "расшифровка должна получиться"
+            assert coa_ai.calls, "используем coa-клиент"
+            assert coa_ai.calls[0]["extra"] == {"reasoning_effort": "low"}
+            assert sk_ai.calls == [], "к deepseek эксклюзив не ходит"
         finally:
             await app.aclose()
             await memory.close()

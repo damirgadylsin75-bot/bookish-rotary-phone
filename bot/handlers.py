@@ -1,4 +1,4 @@
-﻿"""Обработчики Telegram: команды, текст, кнопки и общение с моделью.
+"""Обработчики Telegram: команды, текст, кнопки и общение с моделью.
 
 Здесь живёт вся логика: доступ, лимиты, память, вызов DeepSeek, рендер ответа
 (HTML + кнопки) и фоновое сжатие истории в резюме.
@@ -307,7 +307,10 @@ class BotApp:
         text = (
             "<b>🛠 Админ-панель</b>\n\n"
             "Модель: <code>" + html_lib.escape(self.settings.ai_model) + "</code>\n"
-            "Пул: " + html_lib.escape(self.keys.describe()) + "\n"
+            "Пул текста (sk): " + html_lib.escape(self.keys.describe()) + "\n"
+            "Пул расшифровки (coa): "
+            + html_lib.escape(self.coa.describe())
+            + "\n"
             "Аптайм: " + human_uptime(time.time() - self._started_at) + "\n"
             "Пользователей: " + str(stats["users"])
             + " · чатов: " + str(stats["chats"])
@@ -1113,7 +1116,8 @@ class BotApp:
 
     async def _decode_job(self, message: Message, bot: Bot, image: str) -> None:
         status = await message.answer("🔍 Расшифровываю тетрадь…")
-        text = await self._decode_call(image)
+        user_id = int(getattr(message.from_user, "id", 0) or 0)
+        text = await self._decode_call(image, user_id)
         with suppress(TelegramAPIError):
             await bot.delete_message(message.chat.id, status.message_id)
         if not text:
@@ -1126,12 +1130,16 @@ class BotApp:
         for part in parts:
             await message.answer(part, parse_mode=None)
 
-    async def _decode_call(self, image: str) -> str:
+    async def _decode_call(self, image: str, user_id: int = 0) -> str:
         """Пробует coarena/Gemini, при сбое — deepseek. Пустая строка = не вышло."""
+        exclusive = bool(user_id) and user_id == self.settings.exclusive_user_id
         attempts: list[tuple[str, AIClient | None, KeyPool]] = []
         if self.ai_coa is not None:
-            attempts.append(("coa/gemini", self.ai_coa, self.coa))
-        attempts.append(("sk/deepseek", self.ai, self.keys))
+            label = "coa/gemini low" if exclusive else "coa/gemini"
+            attempts.append((label, self.ai_coa, self.coa))
+        if not exclusive:
+            # Эксклюзивному аккаунту расшифровываем только coa-ключами.
+            attempts.append(("sk/deepseek", self.ai, self.keys))
 
         for label, client, pool in attempts:
             if client is None or pool.size == 0:
@@ -1143,11 +1151,13 @@ class BotApp:
             try:
                 log.info("Расшифровка через %s (модель %s)", label, client.model)
                 # max_tokens=0: лимит не ставим — иначе провайдер режет расшифровку.
+                extra = {"reasoning_effort": "low"} if exclusive else None
                 text = await client.chat(
                     self._decode_messages(image),
                     temperature=0.0,
                     max_tokens=0,
                     api_key=lease.key,
+                    extra=extra,
                 )
                 if len(text.strip()) >= 150:
                     return text
@@ -1161,6 +1171,7 @@ class BotApp:
                     temperature=0.3,
                     max_tokens=0,
                     api_key=lease.key,
+                    extra=extra,
                 )
                 return second if len(second) > len(text) else text
             except AIAuthError as exc:

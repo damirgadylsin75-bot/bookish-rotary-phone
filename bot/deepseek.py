@@ -143,6 +143,7 @@ class AIClient:
         max_tokens: int = 1200,
         api_key: str | None = None,
         deep: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> str:
         """Возвращает текст ответа модели. Бросает AIError при неудаче."""
         payload: dict[str, Any] = {
@@ -160,6 +161,8 @@ class AIClient:
             # «Глубокий» режим на один запрос: возвращаем модели рассуждения.
             payload.pop("thinking", None)
             payload["reasoning_effort"] = "low"
+        if extra:
+            payload.update(extra)
         # Ключ приходит из пула: на каждый запрос свой, чтобы один ключ
         # не обслуживал двух пользователей одновременно.
         request_key = api_key or self._api_key
