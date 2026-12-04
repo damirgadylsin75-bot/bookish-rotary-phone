@@ -558,3 +558,39 @@ def test_text_falls_back_to_coarena_when_tokenrouter_throttles(tmp_path: Path) -
             await memory.close()
 
     asyncio.run(scenario())
+
+def test_tokenrouter_is_primary_when_it_works(tmp_path: Path) -> None:
+    """Основной провайдер — tokenrouter на sk-ключах, coarena только запас."""
+
+    async def scenario() -> None:
+        memory = ChatMemory(tmp_path / "primary.sqlite3")
+        await memory.open()
+        coa_text = GoodBodyAI()
+        main_ai = GoodBodyAI()
+        app = BotApp(
+            _settings(tmp_path),
+            ai=main_ai,  # type: ignore[arg-type]
+            memory=memory,
+            keys=KeyPool(["sk-1"]),
+            coa_keys=KeyPool(["coa-1"]),
+            ai_text=coa_text,  # type: ignore[arg-type]
+        )
+        bot = StreamingBot()
+        app.bind(bot)  # type: ignore[arg-type]
+        app.configure(123, "bot")
+        try:
+            await app._process(
+                chat_id=12,
+                user_id=12,
+                username="u",
+                first_name="Имя",
+                text="привет",
+                reply_to=None,
+            )
+            assert main_ai.calls == 1, "первым отвечает tokenrouter"
+            assert coa_text.calls == 0, "запас не должен трогаться"
+        finally:
+            await app.aclose()
+            await memory.close()
+
+    asyncio.run(scenario())

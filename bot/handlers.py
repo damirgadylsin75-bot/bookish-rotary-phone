@@ -833,11 +833,14 @@ class BotApp:
         """Запрос к модели: основная цепочка провайдеров и запасная."""
         coa_extra = {"thinking": {"type": "disabled"}, "reasoning_effort": "low"}
         attempts: list[tuple[str, AIClient, KeyPool, dict[str, Any] | None]] = []
+        # Основной провайдер — tokenrouter на sk-ключах, как настроено владельцем.
         if route == "coa" and self.ai_coa is not None and self.coa.size > 0:
             attempts.append(("coa/gemini", self.ai_coa, self.coa, {"reasoning_effort": "low"}))
+        else:
+            attempts.append(("tokenrouter", self.ai, self.keys, None))
+        # Запас: coarena, если tokenrouter отказал (429, таймаут, сеть).
         if self.ai_text is not None and self.coa.size > 0:
             attempts.append(("coa/deepseek", self.ai_text, self.coa, coa_extra))
-        attempts.append(("tokenrouter", self.ai, self.keys, None))
         last_error: AIError | None = None
         async with typing_indicator(bot, chat_id):
             for label, client, pool, extra in attempts:
