@@ -321,7 +321,9 @@ class AIClient:
 
     @staticmethod
     async def _sleep(attempt: int, retry_after: str | None = None) -> None:
-        delay = 0.8 * (2**attempt) + random.uniform(0.0, 0.4)
+        # 429 у tokenrouter — это перегрузка («cache-only admission»), нужна
+        # пауза в несколько секунд, а не мгновенный повтор.
+        delay = min(20.0, 2.5 * (2**attempt)) + random.uniform(0.0, 0.5)
         if retry_after:
             try:
                 delay = max(delay, min(float(retry_after), 10.0))

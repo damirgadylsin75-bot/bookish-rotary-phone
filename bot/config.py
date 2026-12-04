@@ -246,7 +246,7 @@ class Settings:
             webhook_path="/" + _env("WEBHOOK_PATH", "/webhook").strip("/"),
             webhook_secret=_env("WEBHOOK_SECRET"),
             log_level=_env("LOG_LEVEL", "INFO").upper(),
-            ai_max_retries=max(0, _env_int("AI_MAX_RETRIES", 2)),
+            ai_max_retries=max(0, _env_int("AI_MAX_RETRIES", 3)),
             web_server=_env("WEB_SERVER", "auto").lower(),
             web_port=_port(web_port_raw, 0),
             port_from_env=bool(port_raw),
