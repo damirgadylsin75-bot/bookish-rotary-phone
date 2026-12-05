@@ -8,13 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import html as html_lib
 import logging
 import time
 from contextlib import asynccontextmanager, suppress
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -30,16 +28,11 @@ from aiogram.types import (
 )
 
 from . import __version__
-from .config import BASE_DIR, Settings
+from .config import Settings
 from .deepseek import AIAuthError, AIClient, AIError
 from .keypool import KeyPool, KeyPoolError
 from .memory import ChatMemory
-from .prompts import (
-    DEFAULT_PROMPT_FILE,
-    build_summary_prompt,
-    load_system_prompt,
-    memory_header,
-)
+from .prompts import build_summary_prompt, build_system_prompt, memory_header
 from .ratelimit import RateLimiter
 from .telegram_ui import (
     ParsedReply,
@@ -145,16 +138,6 @@ class BotApp:
         self.bot: Bot | None = None
         self.bot_id = 0
         self.bot_username = ""
-        # Промпт живёт в файле на сервере: правится без пересборки.
-        # Явно заданный путь — единственный источник; иначе ищем по умолчанию.
-        if settings.system_prompt_file:
-            self._prompt_paths = [Path(settings.system_prompt_file)]
-        else:
-            self._prompt_paths = [
-                settings.data_dir / DEFAULT_PROMPT_FILE,
-                BASE_DIR / DEFAULT_PROMPT_FILE,
-            ]
-        self._prompt_cache: tuple[str, float] = ("", -1.0)
         self.limiter = RateLimiter(settings.rate_limit_per_min, 60.0)
         self._semaphore = asyncio.Semaphore(settings.max_concurrency)
         self._summarizing: set[int] = set()
@@ -195,50 +178,9 @@ class BotApp:
 
         task.add_done_callback(_done)
 
-    def _prompt_source(self) -> str:
-        """Откуда взят промпт — путь к файлу или «встроенный»."""
-        _, source = load_system_prompt(
-            *self._prompt_paths, fallback_name=self.settings.bot_name
-        )
-        return source
-
-    def _prompt_info(self) -> tuple[str, int, str, str]:
-        """Паспорт промпта: путь, длина, отпечаток и время правки. Без текста."""
-        prompt, source = load_system_prompt(
-            *self._prompt_paths, fallback_name=self.settings.bot_name
-        )
-        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
-        stamp = ""
-        if source != "встроенный":
-            try:
-                stamp = time.strftime(
-                    "%d.%m %H:%M UTC", time.gmtime(Path(source).stat().st_mtime)
-                )
-            except OSError:
-                stamp = ""
-        return source, len(prompt), digest, stamp
-
     def _system_prompt(self) -> str:
-        """Промпт из systemprompt.txt как есть; правка файла подхватывается сама."""
-        for path in self._prompt_paths:
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            stamp = stat.st_mtime
-            cached_text, cached_stamp = self._prompt_cache
-            if cached_stamp == stamp and cached_text:
-                return cached_text
-            prompt, source = load_system_prompt(path, fallback_name=self.settings.bot_name)
-            if source != "встроенный":
-                self._prompt_cache = (prompt, stamp)
-                log.info("Системный промпт: %s (%s символов)", source, len(prompt))
-                return prompt
-        prompt, source = load_system_prompt(
-            *self._prompt_paths, fallback_name=self.settings.bot_name
-        )
-        self._prompt_cache = (prompt, -1.0)
-        return prompt
+        """Системный промпт — встроенный, из bot/prompts.py. Файлов не читает."""
+        return build_system_prompt(self.settings.bot_name)
 
     def _build_router(self) -> Router:
         router = Router(name="main")
@@ -270,28 +212,11 @@ class BotApp:
             + self._memory_line()
             + "\n\n/help — что умею. /memory — что помню. /reset — стереть память."
         )
-        is_admin = bool(message.from_user and self._is_admin(message.from_user.id))
         if message.from_user and message.from_user.id in self.settings.exclusive_user_ids:
             greeting, markup = self._exclusive_greeting(name)
-            if is_admin:
-                markup = self._with_prompt_button(markup)
             await message.answer(greeting, reply_markup=markup)
             return
-        if is_admin:
-            await message.answer(
-                text, reply_markup=self._with_prompt_button(InlineKeyboardMarkup(inline_keyboard=[]))
-            )
-            return
         await message.answer(text)
-
-    def _prompt_button(self) -> Any:
-        """Кнопка 🔓: показать системный промпт из файла. Только для админа."""
-        return InlineKeyboardButton(text="🔓", callback_data="sys:prompt")
-
-    def _with_prompt_button(self, markup: Any) -> Any:
-        rows = list(getattr(markup, "inline_keyboard", []) or [])
-        rows.append([self._prompt_button()])
-        return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _memory_line(self) -> str:
         """Честная строка про память: зависит от HISTORY_MESSAGES."""
@@ -681,15 +606,6 @@ class BotApp:
         if action == "reset":
             await self.memory.reset(chat_id)
             await self._edit_message(bot, message, "Память этого чата стёрта.", None)
-        elif action == "prompt":
-            source, length, digest, stamp = self._prompt_info()
-            lines = [
-                "Промпт: " + source,
-                str(length) + " символов, sha256 " + digest,
-            ]
-            if stamp:
-                lines.append("изменён " + stamp)
-            await self._edit_message(bot, message, "\n".join(lines), None)
         elif action == "noop":
             await self._edit_message(bot, message, "Ничего не менял.", None)
 

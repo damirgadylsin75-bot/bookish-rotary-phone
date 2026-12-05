@@ -143,8 +143,6 @@ class Settings:
     port_from_env: bool = False
     telegram_proxy: str = ""
     telegram_api_url: str = ""
-    # Путь к файлу с системным промптом (если задан в SYSTEM_PROMPT_FILE).
-    system_prompt_file: str = ""
     # Сколько ключей одновременно спрашивают модель: кто ответил первым — того и ответ.
     ai_race: int = 3
     # Пауза между запусками (0 — все сразу).
@@ -254,7 +252,6 @@ class Settings:
             port_from_env=bool(port_raw),
             telegram_proxy=_env_first(*PROXY_ENV_NAMES),
             telegram_api_url=_env_first("TELEGRAM_API_URL", "BOT_API_URL"),
-            system_prompt_file=_env("SYSTEM_PROMPT_FILE"),
             # Стрим у роутера нестабилен и не быстрее: по умолчанию выключен.
             ai_race=max(1, _env_int("AI_RACE", 3)),
             ai_race_delay=max(0.0, _env_float("AI_RACE_DELAY", 0.0)),

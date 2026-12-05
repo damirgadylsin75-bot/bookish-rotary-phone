@@ -58,8 +58,6 @@ def _settings(tmp_path: Path) -> Settings:
         rate_limit_per_min=100,
         history_messages=10,
         ai_stream=False,  # стрим проверяем отдельно, здесь нужен обычный путь
-        # тесты не должны подхватывать боевой systemprompt.txt из репозитория
-        system_prompt_file=str(tmp_path / "нет-промпта.txt"),
     )
 
 

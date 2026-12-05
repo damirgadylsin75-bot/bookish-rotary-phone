@@ -306,8 +306,8 @@ def test_client_exposes_model_name() -> None:
     assert client.model == "gemini-3-8-flash", "лог расшифровки берёт client.model"
     asyncio.run(client.close())
 
-def test_admin_start_has_unlock_button(tmp_path: Path) -> None:
-    """В приветствии админа есть кнопка 🔓 с системным промптом."""
+def test_admin_start_has_no_prompt_button(tmp_path: Path) -> None:
+    """Кнопки 🔓 больше нет: приветствие админа приходит без клавиатуры."""
 
     async def scenario() -> None:
         memory = ChatMemory(tmp_path / "admin5.sqlite3")
@@ -330,93 +330,7 @@ def test_admin_start_has_unlock_button(tmp_path: Path) -> None:
 
             msg.answer = answer  # type: ignore[assignment]
             await app.on_start(msg)  # type: ignore[arg-type]
-            keyboard = markups[-1].inline_keyboard
-            assert any(btn.callback_data == "sys:prompt" for row in keyboard for btn in row)
-            assert any(btn.text == "🔓" for row in keyboard for btn in row)
-        finally:
-            await app.aclose()
-            await memory.close()
-
-    asyncio.run(scenario())
-
-
-def test_system_prompt_comes_from_file_verbatim(tmp_path: Path) -> None:
-    """systemprompt.txt подхватывается как есть, без подстановок."""
-    from bot.prompts import load_system_prompt
-
-    prompt_file = tmp_path / "systemprompt.txt"
-    body = "Ты отвечаешь коротко.\nНикаких %BOT_NAME% и добавок."
-    prompt_file.write_text(body, encoding="utf-8")
-
-    prompt, source = load_system_prompt(prompt_file, fallback_name="Тест")
-    assert prompt == body, "текст берётся 1 в 1"
-    assert "%BOT_NAME%" in prompt, "подстановок нет"
-    assert source == str(prompt_file)
-
-    missing, source2 = load_system_prompt(tmp_path / "нет.txt", fallback_name="Тест")
-    assert source2 == "встроенный"
-    assert "«Тест»" in missing
-
-def test_unlock_button_shows_only_prompt_passport(tmp_path: Path) -> None:
-    """Кнопка 🔓 не выводит текст промпта, только путь, длину и отпечаток."""
-
-    async def scenario() -> None:
-        memory = ChatMemory(tmp_path / "admin6.sqlite3")
-        await memory.open()
-        app = BotApp(_settings(tmp_path), ai=FakeAI(), memory=memory, keys=KeyPool(["k"]))
-        bot = FakeBot()
-        app.bind(bot)  # type: ignore[arg-type]
-        app.configure(123, "bot")
-
-        prompt_file = tmp_path / "systemprompt.txt"
-        secret = "СЕКРЕТНЫЙ ТЕКСТ ПРОМПТА"
-        prompt_file.write_text("# " + secret + "\n" + "х" * 500, encoding="utf-8")
-        app._prompt_paths = [prompt_file]
-        app._prompt_cache = ("", -1.0)
-
-        class Callback:
-            chat = type("Chat", (), {"id": OWNER})()
-            from_user = FakeUser(OWNER)
-            message = FakeMessage(OWNER, "")
-            data = "sys:prompt"
-
-            async def answer(self, *args: Any, **kwargs: Any) -> bool:
-                return True
-
-        try:
-            await app.on_callback(Callback(), bot)  # type: ignore[arg-type]
-            shown = "\n".join(text for _cid, text in bot.sent)
-            assert secret not in shown, "текст промпта в чат не уходит"
-            assert str(prompt_file) in shown
-            assert "sha256" in shown
-            assert "символов" in shown
-        finally:
-            await app.aclose()
-            await memory.close()
-
-    asyncio.run(scenario())
-
-def test_prompt_button_does_not_touch_coarena(tmp_path: Path) -> None:
-    """Кнопка 🔓 только показывает паспорт промпта: никаких запросов в coarena."""
-
-    async def scenario() -> None:
-        memory = ChatMemory(tmp_path / "admin7.sqlite3")
-        await memory.open()
-        app = BotApp(_settings(tmp_path), ai=FakeAI(), memory=memory, keys=KeyPool(["k"]))
-        bot = FakeBot()
-        app.bind(bot)  # type: ignore[arg-type]
-        app.configure(123, "bot")
-        try:
-            class Message:
-                chat = type("Chat", (), {"id": OWNER})()
-
-                async def edit_text(self, text: str, **kwargs: Any) -> bool:
-                    return True
-
-            await app._handle_system(bot, Message(), "prompt")  # type: ignore[arg-type]
-            shown = "\n".join(text for _cid, text in bot.sent)
-            assert "coarena" not in shown.lower(), shown
-            assert "Промпт:" in shown
+            assert markups[-1] is None, "клавиатуры с 🔓 нет"
         finally:
             await app.aclose()
             await memory.close()
